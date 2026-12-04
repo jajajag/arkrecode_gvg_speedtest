@@ -1321,10 +1321,10 @@ def run_daily_cleanup(client, login_data):
 
 def pvp_reward_window(now):
     now = now.astimezone(timezone.utc)
-    start = now.replace(hour=21, minute=1, second=0, microsecond=0)
+    start = now.replace(hour=21, minute=0, second=1, microsecond=0)
     if now.weekday() != 6 or now < start:
         return None
-    return start, start.replace(hour=0, minute=0) + timedelta(days=1)
+    return start, start.replace(hour=0, minute=0, second=0) + timedelta(days=1)
 
 
 def pvp_reward_status(result, week):

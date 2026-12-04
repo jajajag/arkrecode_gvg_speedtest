@@ -83,7 +83,8 @@ def collect_defences(data, db_path=DATA_DB_PATH):
     def guild(camp):
         info = (camp or {}).get('GuildInfo') or {}
         return {'id': oid(info.get('_id')), 'name': str(info.get('Name') or '')}
-    our = guild(war.get('MyCampData'))
+    my_camp = war.get('MyCampData') or {}
+    our = guild(my_camp)
     if not our['name']:
         raise GameRequestError('团战响应缺少我方公会信息')
     camp = war.get('EnemyCampData') or {}
@@ -101,7 +102,18 @@ def collect_defences(data, db_path=DATA_DB_PATH):
         members.append(member)
     if members and not enemy['name']:
         raise GameRequestError('敌方防守存在但缺少公会信息')
-    save_defence_match(players, db_path)
+    if players:
+        save_defence_match(players, db_path)
+    else:
+        own_players = my_camp.get('PlayerInfoList') or []
+        if not isinstance(own_players, list):
+            raise GameRequestError('我方防守列表格式异常')
+        save_defence_match([
+            player for player in own_players
+            if (player.get('PlayerInfo') or {}).get('CUID') is not None
+            and isinstance(player.get('DefenceTeamData'), dict)
+            and player['DefenceTeamData']
+        ], db_path, own_camp=True)
     return our, enemy, members
 
 
@@ -394,8 +406,8 @@ def cleanup_account(client):
 
 def _update_all_sync(run_daily=False):
     progress = {
-        '大号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
         '大号数据查询': '未执行',
+        '大号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
         '小号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
         '小号目标名单': '未执行',
         '小号数据采集': '未执行',
@@ -419,6 +431,15 @@ def _update_all_with_progress(run_daily, progress, warnings):
     client = get_game_client(reload_config=True, account='main')
     alt = get_game_client(reload_config=True, account='alt')
     client.login(attempts=3, force=True)
+
+    progress['大号数据查询'] = '运行中'
+    war = None
+    try:
+        war = client.call('GuildWarHandler.QueryFullGuildWarData', {},
+                          required_key='GuildWarData')
+    except Exception as exc:
+        progress['大号数据查询'] = '失败：{}'.format(exc)
+
     master_changed = False
     alias_count = 0
     with requests.Session() as download_session:
@@ -433,18 +454,18 @@ def _update_all_with_progress(run_daily, progress, warnings):
         except Exception as exc:
             warnings.append('角色别名表下载失败：{}'.format(exc))
 
+    # Saving defences uses the master database to calculate HP.
+    our_guild = enemy_guild = None
+    members = []
+    if war is not None:
+        try:
+            our_guild, enemy_guild, members = collect_defences(war)
+            progress['大号数据查询'] = '正常'
+        except Exception as exc:
+            progress['大号数据查询'] = '失败：{}'.format(exc)
+
     if run_daily:
         progress['大号日常'] = cleanup_account(client)
-    progress['大号数据查询'] = '运行中'
-    war = our_guild = enemy_guild = None
-    members = []
-    try:
-        war = client.call('GuildWarHandler.QueryFullGuildWarData', {},
-                          required_key='GuildWarData')
-        our_guild, enemy_guild, members = collect_defences(war)
-        progress['大号数据查询'] = '正常'
-    except Exception as exc:
-        progress['大号数据查询'] = '失败：{}'.format(exc)
 
     progress['小号数据采集'] = '运行中'
     try:

@@ -431,15 +431,22 @@ def load_set_names(path=MASTER_DB_PATH):
 
 
 def defence_role_line(row, roles, artifacts, set_names):
-    main_props = ''.join(main_prop_text(row[part + '_prop'])
-                         for part in ('shoes', 'ring', 'necklace'))
     sets = ''.join((str(count) if count > 1 else '') + set_names.get(key, key)
                    for key, count in Counter(filter(None, (row['sets'] or '').split(','))).items())
-    details = [sets or '无成套', main_props]
+    details = [sets or '无成套']
+    full_stats = row['speed'] is not None
+    if not full_stats:
+        details.append(''.join(main_prop_text(row[part + '_prop'])
+                               for part in ('shoes', 'ring', 'necklace')))
     if row['artifact_id']:
         details.append('{}级{}'.format(row['artifact_lv'] if row['artifact_lv'] is not None else '?',
                                      artifacts.get(row['artifact_id'], row['artifact_id'])))
-    details.append('{}生'.format(row['hp']))
+    if full_stats:
+        details.append(
+            '{speed}速 | {hp}生 | {defence}防 | {effect_hit_pct}命 | {resistance_pct}抗'.format_map(row)
+        )
+    else:
+        details.append('{}生'.format(row['hp']))
     return '{}：{}'.format(roles.get(row['role_id'], row['role_id']), ' | '.join(details))
 
 

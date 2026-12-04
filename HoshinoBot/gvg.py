@@ -156,16 +156,16 @@ def register_gvg(service):
     _REGISTERED = True
     init_database()
 
-    @service.scheduled_job('cron', hour=0, minute=1, timezone='UTC')
+    @service.scheduled_job('cron', hour=0, minute=0, second=1, timezone='UTC')
     async def gvg_daily_update():
         await run_update_job(service, run_daily=True)
 
     @service.scheduled_job('cron', day_of_week='sun', hour='22',
-                           minute='5-59/8', timezone='UTC', max_instances=1,
-                           coalesce=True)
+                           minute='4-59/8', second=1, timezone='UTC',
+                           max_instances=1, coalesce=True)
     @service.scheduled_job('cron', day_of_week='sun', hour='21,23',
-                           minute='1-59/8', timezone='UTC', max_instances=1,
-                           coalesce=True)
+                           minute='0-59/8', second=1, timezone='UTC',
+                           max_instances=1, coalesce=True)
     async def pvp_week_reward():
         try:
             messages = await asyncio.to_thread(run_pvp_rewards_sync)

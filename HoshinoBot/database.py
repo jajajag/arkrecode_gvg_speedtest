@@ -1,6 +1,7 @@
 import hashlib
 import importlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS gvg_defence (
     cuid INTEGER NOT NULL,
     name TEXT NOT NULL,
     avatar_role_id TEXT,
+    defence_team_json TEXT,
     UNIQUE (match_date, cuid)
 );
 CREATE TABLE IF NOT EXISTS gvg_defence_units (
@@ -85,6 +87,13 @@ CREATE TABLE IF NOT EXISTS gvg_defence_units (
     ring_prop TEXT, ring_value REAL,
     necklace_prop TEXT, necklace_value REAL,
     hp INTEGER NOT NULL,
+    speed INTEGER,
+    defence INTEGER,
+    effect_hit_pct INTEGER,
+    resistance_pct INTEGER,
+    attack INTEGER,
+    critical_rate_pct INTEGER,
+    critical_damage_pct INTEGER,
     PRIMARY KEY (defence_id, team, pos)
 );
 CREATE TABLE IF NOT EXISTS gvg_members (
@@ -134,7 +143,19 @@ def init_database(path=DATA_DB_PATH):
         if 'pvp_equips' in tables and 'observed_at' in {
                 row[1] for row in conn.execute('PRAGMA table_info(pvp_equips)')}:
             raise ValueError('检测到旧版装备时间戳，请先运行 migrate_gvg_db.py')
-        conn.executescript(SCHEMA_SQL)
+        conn.executescript('BEGIN IMMEDIATE;\n' + SCHEMA_SQL)
+        additions = {
+            'gvg_defence': {'defence_team_json': 'TEXT'},
+            'gvg_defence_units': dict.fromkeys((
+                'speed', 'defence', 'effect_hit_pct', 'resistance_pct',
+                'attack', 'critical_rate_pct', 'critical_damage_pct',
+            ), 'INTEGER'),
+        }
+        for table, new_columns in additions.items():
+            columns = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
+            for column, sql_type in new_columns.items():
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {sql_type}')
         conn.commit()
     finally:
         conn.close()
@@ -366,8 +387,58 @@ def _stats_source(master_path):
     return helper
 
 
-def defence_unit_rows(teams, master_path=MASTER_DB_PATH):
-    """Calculate HP before discarding raw data; preserve response skill order."""
+def _equipment_prop_value(prop):
+    return prop.get('Value', prop.get('SValue'))
+
+
+def _defence_role_for_panel(role):
+    """Adapt defence equipment to the stat calculator without changing the snapshot."""
+    equipment = {}
+    for part, equip in (role.get('EquipmentMap') or {}).items():
+        main = equip.get('MainProp') or {}
+        subprops = equip.get('SubProps') or {}
+        equipment[part] = {
+            **equip,
+            'MainProp': {**main, 'SValue': _equipment_prop_value(main)},
+            'SubProps': {
+                **subprops,
+                'SourceValues': [
+                    {**prop, 'Value': _equipment_prop_value(prop)}
+                    for prop in subprops.get('SourceValues') or []
+                ],
+            },
+        }
+    return {**role, 'EquipmentMap': equipment}
+
+
+def has_full_defence_stats(role, own_camp):
+    equipment = role.get('EquipmentMap')
+    if not isinstance(equipment, dict) or not (role.get('LV') or role.get('Level')):
+        return False
+    if not equipment:
+        return own_camp
+    has_non_hp_substat = False
+    for equip in equipment.values():
+        main = equip.get('MainProp') or {}
+        main_value = num(_equipment_prop_value(main), math.nan)
+        if not main.get('PropertyType') or not math.isfinite(main_value):
+            return False
+        substats = (equip.get('SubProps') or {}).get('SourceValues')
+        if not isinstance(substats, list) or (not own_camp and not substats):
+            return False
+        for prop in substats:
+            kind = prop.get('PropertyType')
+            value = num(_equipment_prop_value(prop), math.nan)
+            if not kind or not math.isfinite(value):
+                return False
+            if value and kind not in ('HPValue', 'HPRate'):
+                has_non_hp_substat = True
+    # Enemy responses can include HP and equipment main stats with other substats hidden.
+    return own_camp or has_non_hp_substat
+
+
+def defence_unit_rows(teams, master_path=MASTER_DB_PATH, *, own_camp=False):
+    """Calculate the available panel stats for each defence role."""
     rows = []
     with _STATS_LOCK:
         helper = _stats_source(master_path)
@@ -377,7 +448,7 @@ def defence_unit_rows(teams, master_path=MASTER_DB_PATH):
                              key=lambda item: int(item[0]))
             if len(entries) > 3:
                 raise ValueError('每半场防守角色不能超过三人')
-            stats = helper.calculate_team_stats([role for _, role in entries])
+            stats = helper.calculate_team_stats([_defence_role_for_panel(role) for _, role in entries])
             for (pos, role), panel in zip(entries, stats):
                 equipment = role.get('EquipmentMap') or {}
                 counts = Counter((equipment.get(part) or {}).get('Set') for part in
@@ -400,23 +471,43 @@ def defence_unit_rows(teams, master_path=MASTER_DB_PATH):
                        bond.get('StaticID'), bond.get('LV'), levels, ','.join(sets)]
                 for part in ('Shoes', 'Ring', 'Necklace'):
                     prop = (equipment.get(part) or {}).get('MainProp') or {}
-                    row.extend((prop.get('PropertyType'), num(prop.get('SValue'), None)))
+                    value = prop.get('SValue', _equipment_prop_value(prop))
+                    row.extend((prop.get('PropertyType'), num(value, None)))
                 row.append(round(panel['HP']))
+                if role['StaticID'] in master.roles and has_full_defence_stats(role, own_camp):
+                    row.extend((round(panel['Speed']), round(panel['Defence']),
+                                round(panel['EffectHitRate'] * 100),
+                                round(panel['ResistanceRate'] * 100),
+                                round(panel['Attack']), round(panel['CriticalRate'] * 100),
+                                round(panel['CriticalDamageRate'] * 100)))
+                else:
+                    row.extend((None,) * 7)
                 rows.append(tuple(row))
     return rows
 
 
-def insert_defence(conn, match_date, cuid, name, avatar, teams, master_path=MASTER_DB_PATH):
-    units = defence_unit_rows(teams, master_path)
+def insert_defence(conn, match_date, cuid, name, avatar, teams, master_path=MASTER_DB_PATH,
+                   *, own_camp=False):
+    units = defence_unit_rows(teams, master_path, own_camp=own_camp)
+    team_json = json.dumps(teams, ensure_ascii=False, separators=(',', ':'))
     conn.execute('DELETE FROM gvg_defence WHERE match_date=? AND cuid=?', (match_date, int(cuid)))
-    cursor = conn.execute('INSERT INTO gvg_defence(match_date,cuid,name,avatar_role_id) '
-                          'VALUES (?,?,?,?)', (match_date, int(cuid), name, avatar))
+    cursor = conn.execute(
+        'INSERT INTO gvg_defence(match_date,cuid,name,avatar_role_id,defence_team_json) '
+        'VALUES (?,?,?,?,?)', (match_date, int(cuid), name, avatar, team_json),
+    )
     defence_id = cursor.lastrowid
-    conn.executemany('INSERT INTO gvg_defence_units VALUES (' + ','.join('?' for _ in range(20)) + ')',
-                     ((defence_id, *row) for row in units))
+    conn.executemany(
+        'INSERT INTO gvg_defence_units '
+        '(defence_id, team, pos, role_id, lv, star, awaken_lv, imprint_lv, is_self_imprint, '
+        'artifact_id, artifact_lv, skill_levels, sets, shoes_prop, shoes_value, ring_prop, '
+        'ring_value, necklace_prop, necklace_value, hp, speed, defence, effect_hit_pct, resistance_pct, '
+        'attack, critical_rate_pct, critical_damage_pct) '
+        'VALUES (' + ','.join('?' for _ in range(27)) + ')',
+        ((defence_id, *row) for row in units),
+    )
 
 
-def save_defence_match(players, db_path=DATA_DB_PATH, match_date=None):
+def save_defence_match(players, db_path=DATA_DB_PATH, match_date=None, *, own_camp=False):
     if not players:
         return
     match_date = match_date or today()
@@ -427,6 +518,7 @@ def save_defence_match(players, db_path=DATA_DB_PATH, match_date=None):
             for player in players:
                 info = player['PlayerInfo']
                 insert_defence(conn, match_date, info['CUID'], str(info.get('Name') or info['CUID']),
-                               str(info.get('LeaderSID') or ''), player['DefenceTeamData'])
+                               str(info.get('LeaderSID') or ''), player['DefenceTeamData'],
+                               own_camp=own_camp)
     finally:
         conn.close()
