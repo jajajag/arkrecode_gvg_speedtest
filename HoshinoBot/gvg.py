@@ -2,7 +2,10 @@ import asyncio
 import random
 import re
 
+from apscheduler.triggers.cron import CronTrigger
+
 from .api import group_account
+from .daily import SCHEDULE_OFFSET
 from .database import init_database
 from .queries import (
     format_defence,
@@ -25,21 +28,33 @@ from .updater import (
 )
 
 
+class DelayedCronTrigger(CronTrigger):
+    """Shift whole-second UTC cron times by the configured offset."""
+
+    def get_next_fire_time(self, previous_fire_time, now):
+        if previous_fire_time is not None:
+            previous_fire_time -= SCHEDULE_OFFSET
+        fire_time = super().get_next_fire_time(
+            previous_fire_time, now - SCHEDULE_OFFSET)
+        return fire_time + SCHEDULE_OFFSET if fire_time is not None else None
+
+
 async def report_to_superuser(message):
     import hoshino
     from hoshino.config import SUPERUSERS
 
     if not SUPERUSERS:
-        return
+        return False
     bot = hoshino.get_bot()
     self_ids = list(bot.get_self_ids())
     if not self_ids:
-        return
+        return False
     await bot.send_private_msg(
         self_id=random.choice(self_ids),
         user_id=SUPERUSERS[0],
         message=message,
     )
+    return True
 
 
 async def run_update_job(service, bot=None, ev=None, notify_superuser=True,
@@ -156,23 +171,35 @@ def register_gvg(service):
     _REGISTERED = True
     init_database()
 
-    @service.scheduled_job('cron', hour=0, minute=0, second=1, timezone='UTC')
+    @service.scheduled_job(
+        DelayedCronTrigger(hour=0, minute=0, second=0, timezone='UTC'))
     async def gvg_daily_update():
         await run_update_job(service, run_daily=True)
 
-    @service.scheduled_job('cron', day_of_week='sun', hour='22',
-                           minute='4-59/8', second=1, timezone='UTC',
-                           max_instances=1, coalesce=True)
-    @service.scheduled_job('cron', day_of_week='sun', hour='21,23',
-                           minute='0-59/8', second=1, timezone='UTC',
-                           max_instances=1, coalesce=True)
+    @service.scheduled_job(
+        DelayedCronTrigger(day_of_week='sun', hour='22', minute='4-59/8',
+                           second=0, timezone='UTC'),
+        max_instances=1, coalesce=True)
+    @service.scheduled_job(
+        DelayedCronTrigger(day_of_week='sun', hour='21,23', minute='0-59/8',
+                           second=0, timezone='UTC'),
+        max_instances=1, coalesce=True)
     async def pvp_week_reward():
         try:
-            messages = await asyncio.to_thread(run_pvp_rewards_sync)
+            messages, entry_reports = await asyncio.to_thread(run_pvp_rewards_sync)
             for message in messages:
                 service.logger.info('PVP weekly reward: {}'.format(message))
         except Exception as exc:
             service.logger.exception(exc)
+            entry_reports = ['JJC 定时进场任务异常，进场结果未确认，请查看机器人日志。']
+        if entry_reports:
+            message = '\n'.join(entry_reports)
+            service.logger.info(message)
+            try:
+                if not await report_to_superuser(message):
+                    service.logger.warning('JJC 进场结果未能私信，无可用 QQ 或 Bot 主配置')
+            except Exception:
+                service.logger.exception('JJC 进场结果 QQ 私信发送失败')
 
     @service.on_prefix('团战')
     async def gvg_command(bot, ev):

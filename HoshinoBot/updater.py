@@ -555,7 +555,7 @@ def run_daily_sync():
 
 def run_pvp_rewards_sync(db_path=DATA_DB_PATH):
     if not WORKFLOW_LOCK.acquire(blocking=False):
-        return []
+        return [], []
     try:
         return run_pvp_rewards(db_path)
     finally:

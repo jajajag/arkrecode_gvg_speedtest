@@ -13,6 +13,8 @@ from .database import (
 )
 
 
+SCHEDULE_OFFSET = timedelta(milliseconds=100)
+PVP_RETRY_INTERVAL = timedelta(minutes=8)
 HUNT_STATUS_ID = 'HuntActivity'
 HUNT_ELEMENTS = ('Fire', 'Ice', 'Earth', 'Light', 'Dark')
 HUNT_NAMES = dict(zip(HUNT_ELEMENTS, ('火', '水', '木', '光', '暗')))
@@ -1321,10 +1323,11 @@ def run_daily_cleanup(client, login_data):
 
 def pvp_reward_window(now):
     now = now.astimezone(timezone.utc)
-    start = now.replace(hour=21, minute=0, second=1, microsecond=0)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = midnight.replace(hour=21) + SCHEDULE_OFFSET
     if now.weekday() != 6 or now < start:
         return None
-    return start, start.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+    return start, midnight + timedelta(days=1)
 
 
 def pvp_reward_status(result, week):
@@ -1340,64 +1343,82 @@ def pvp_reward_status(result, week):
     return False if False in flags else None
 
 
-def claim_pvp_week_reward(account, deadline):
-    client = get_game_client(account=account)
-    with client.request_deadline(deadline.timestamp()):
-        # Reuse the shared session; leave failures to the next scheduled round.
-        data = client.call(
-            'PVPHandler.QueryPVPData', attempts=1, login_attempts=1)
-        rank = (data.get('PVPData') or {}).get('PVPRankInfo') or {}
-        week = rank.get('RankWeek')
-        info = rank.get('PVPInfo') or {}
-        if not isinstance(week, int) or info.get('NowWeek') != week:
-            raise GameRequestError('Arena week has not synchronized')
-        target = week - 1
-        if pvp_reward_status(data, target) is True:
-            return 'already claimed'
-        try:
-            result = client.call_once(
-                'PVPHandler.ChoosePVPWeekReward', {'ItemStaticID': '2'})
-        except Exception:
-            # Already-claimed responses can be plain text; a timeout can also
-            # follow a successful claim. Verify state instead of claiming again.
-            result = {}
-        if pvp_reward_status(result, target) is True:
-            return 'claimed diamonds'
-        data = client.call(
-            'PVPHandler.QueryPVPData', attempts=1, login_attempts=1)
-        if pvp_reward_status(data, target) is True:
-            return 'claim confirmed'
-        raise GameRequestError('Weekly reward is not confirmed claimed')
+def enter_pvp(client):
+    data = client.call(
+        'PVPHandler.QueryPVPData', attempts=1, login_attempts=1)
+    rank = (data.get('PVPData') or {}).get('PVPRankInfo') or {}
+    week = rank.get('RankWeek')
+    info = rank.get('PVPInfo') or {}
+    if not isinstance(week, int) or info.get('NowWeek') != week:
+        raise GameRequestError('Arena week has not synchronized')
+    return data, week
+
+
+def claim_pvp_week_reward(client, data, week):
+    target = week - 1
+    if pvp_reward_status(data, target) is True:
+        return 'already claimed'
+    try:
+        result = client.call_once(
+            'PVPHandler.ChoosePVPWeekReward', {'ItemStaticID': '2'})
+    except Exception:
+        # Already-claimed responses can be plain text; a timeout can also
+        # follow a successful claim. Verify state instead of claiming again.
+        result = {}
+    if pvp_reward_status(result, target) is True:
+        return 'claimed diamonds'
+    data = client.call(
+        'PVPHandler.QueryPVPData', attempts=1, login_attempts=1)
+    if pvp_reward_status(data, target) is True:
+        return 'claim confirmed'
+    raise GameRequestError('Weekly reward is not confirmed claimed')
 
 
 def run_pvp_rewards(db_path=DATA_DB_PATH):
-    window = pvp_reward_window(datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    window = pvp_reward_window(now)
     if window is None:
-        return []
+        return [], []
     start, deadline = window
-    messages = []
+    last_round = now + PVP_RETRY_INTERVAL >= deadline
+    window_id = start.date().isoformat()
+    messages, entry_reports = [], []
     conn = connect_data(db_path)
     try:
-        for account in ('main', 'alt'):
-            now = datetime.now(timezone.utc)
-            if now >= deadline:
-                break
+        for account, label in (('main', '大号'), ('alt', '小号')):
             key = 'pvp_week_reward_' + account
             state = json.loads(meta_get(conn, key) or '{}')
-            if state.get('window') != start.date().isoformat():
-                state = {'window': start.date().isoformat()}
+            if state.get('window') != window_id:
+                state = {'window': window_id}
             if state.get('done'):
                 continue
             state.pop('next_try', None)
-            try:
-                status = claim_pvp_week_reward(account, deadline)
-                state['done'] = True
-                messages.append('{}: {}'.format(account, status))
-            except Exception as exc:
-                messages.append(
-                    '{}: retry in 8 minutes: {}'.format(account, exc))
+            week = None
+            if datetime.now(timezone.utc) < deadline:
+                try:
+                    client = get_game_client(account=account)
+                    with client.request_deadline(deadline.timestamp()):
+                        data, week = enter_pvp(client)
+                        status = claim_pvp_week_reward(client, data, week)
+                    state['done'] = True
+                    messages.append('{}: {}'.format(account, status))
+                except Exception as exc:
+                    retry_status = 'final attempt failed' if last_round else 'retry in 8 minutes'
+                    messages.append(f'{account}: {retry_status}: {exc}')
+
+            entry_status = state.get('entry_status')
+            if entry_status != 'confirmed':
+                if week is not None:
+                    state['entry_status'] = 'confirmed'
+                    entry_reports.append(f'{label} JJC 进场成功（第 {week} 周）')
+                elif last_round and entry_status != 'failed':
+                    state['entry_status'] = 'failed'
+                    entry_reports.append(f'{label} JJC 本周未能确认进场，重试已结束')
+                elif entry_status is None:
+                    state['entry_status'] = 'pending'
+                    entry_reports.append(f'{label} JJC 进场未确认，将继续重试')
             meta_set(conn, key, json.dumps(state))
             conn.commit()
     finally:
         conn.close()
-    return messages
+    return messages, entry_reports
