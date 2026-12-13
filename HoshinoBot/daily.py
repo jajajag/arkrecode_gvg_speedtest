@@ -13,7 +13,6 @@ from .database import (
 )
 
 
-SCHEDULE_OFFSET = timedelta(milliseconds=100)
 PVP_RETRY_INTERVAL = timedelta(minutes=8)
 HUNT_STATUS_ID = 'HuntActivity'
 HUNT_ELEMENTS = ('Fire', 'Ice', 'Earth', 'Light', 'Dark')
@@ -1324,7 +1323,7 @@ def run_daily_cleanup(client, login_data):
 def pvp_reward_window(now):
     now = now.astimezone(timezone.utc)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    start = midnight.replace(hour=21) + SCHEDULE_OFFSET
+    start = midnight.replace(hour=21)
     if now.weekday() != 6 or now < start:
         return None
     return start, midnight + timedelta(days=1)

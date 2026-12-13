@@ -5,7 +5,6 @@ import re
 from apscheduler.triggers.cron import CronTrigger
 
 from .api import group_account
-from .daily import SCHEDULE_OFFSET
 from .database import init_database
 from .queries import (
     format_defence,
@@ -28,17 +27,6 @@ from .updater import (
 )
 
 
-class DelayedCronTrigger(CronTrigger):
-    """Shift whole-second UTC cron times by the configured offset."""
-
-    def get_next_fire_time(self, previous_fire_time, now):
-        if previous_fire_time is not None:
-            previous_fire_time -= SCHEDULE_OFFSET
-        fire_time = super().get_next_fire_time(
-            previous_fire_time, now - SCHEDULE_OFFSET)
-        return fire_time + SCHEDULE_OFFSET if fire_time is not None else None
-
-
 async def report_to_superuser(message):
     import hoshino
     from hoshino.config import SUPERUSERS
@@ -59,8 +47,22 @@ async def report_to_superuser(message):
 
 async def run_update_job(service, bot=None, ev=None, notify_superuser=True,
                          run_daily=False):
+    loop = asyncio.get_running_loop()
+
+    async def send_first_result(message):
+        try:
+            if not await report_to_superuser(message):
+                service.logger.warning('团战首查结果未能私信：{}'.format(message))
+        except Exception:
+            service.logger.exception('团战首查结果 QQ 私信发送失败')
+
+    def report_first(message):
+        asyncio.run_coroutine_threadsafe(send_first_result(message), loop)
+
     try:
-        result = await asyncio.to_thread(update_all_sync, run_daily=run_daily)
+        result = await asyncio.to_thread(
+            update_all_sync, run_daily=run_daily,
+            report_first=report_first if run_daily else None)
         message = update_result_text(result)
         if notify_superuser:
             await report_to_superuser(message)
@@ -172,16 +174,17 @@ def register_gvg(service):
     init_database()
 
     @service.scheduled_job(
-        DelayedCronTrigger(hour=0, minute=0, second=0, timezone='UTC'))
+        CronTrigger(hour=23, minute=59, second=50, timezone='UTC'),
+        misfire_grace_time=30)
     async def gvg_daily_update():
         await run_update_job(service, run_daily=True)
 
     @service.scheduled_job(
-        DelayedCronTrigger(day_of_week='sun', hour='22', minute='4-59/8',
+        CronTrigger(day_of_week='sun', hour='22', minute='4-59/8',
                            second=0, timezone='UTC'),
         max_instances=1, coalesce=True)
     @service.scheduled_job(
-        DelayedCronTrigger(day_of_week='sun', hour='21,23', minute='0-59/8',
+        CronTrigger(day_of_week='sun', hour='21,23', minute='0-59/8',
                            second=0, timezone='UTC'),
         max_instances=1, coalesce=True)
     async def pvp_week_reward():

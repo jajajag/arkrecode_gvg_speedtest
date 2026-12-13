@@ -1,6 +1,7 @@
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import requests
@@ -135,11 +136,18 @@ def collect_equipment(client, members, db_path=DATA_DB_PATH):
 
 def collect_rank_equipment(client, db_path=DATA_DB_PATH):
     rows = query_pvp_ranks(client)
+    members = {}
+    failures = []
     for item in rows[:100]:
-        info = item.get('PlayerInfo') or {}
-        if info.get('CUID') is None or not isinstance(item.get('PVPInfo'), dict):
-            raise GameRequestError('竞技场排名缺少玩家或防守数据')
-        save_player_equipment(item, info['CUID'], info.get('Name') or str(info['CUID']), db_path)
+        info = item.get('PlayerInfo') if isinstance(item, dict) else None
+        try:
+            cuid = int(info['CUID'])
+        except (KeyError, TypeError, ValueError):
+            failures.append('竞技场排名缺少有效 CUID')
+            continue
+        members[cuid] = dict(cuid=cuid, name=info.get('Name') or str(cuid))
+    saved, errors = collect_equipment(client, members.values(), db_path)
+    return saved, failures + errors
 
 
 def guild_members(guild_data):
@@ -386,11 +394,11 @@ def update_master(bulletin, http):
     return changed
 
 
-def update_all_sync(run_daily=False):
+def update_all_sync(run_daily=False, report_first=None):
     if not WORKFLOW_LOCK.acquire(blocking=False):
         raise GameRequestError('已有日常或数据采集任务运行中')
     try:
-        return _update_all_sync(run_daily)
+        return _update_all_sync(run_daily, report_first)
     finally:
         WORKFLOW_LOCK.release()
 
@@ -404,7 +412,7 @@ def cleanup_account(client):
         return '失败：{}'.format(exc)
 
 
-def _update_all_sync(run_daily=False):
+def _update_all_sync(run_daily=False, report_first=None):
     progress = {
         '大号数据查询': '未执行',
         '大号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
@@ -414,7 +422,7 @@ def _update_all_sync(run_daily=False):
     }
     warnings = []
     try:
-        result = _update_all_with_progress(run_daily, progress, warnings)
+        result = _update_all_with_progress(run_daily, progress, warnings, report_first)
     except Exception as exc:
         running = [name for name, status in progress.items() if status == '运行中']
         for name in running:
@@ -426,17 +434,38 @@ def _update_all_sync(run_daily=False):
     return result
 
 
-def _update_all_with_progress(run_daily, progress, warnings):
+def _update_all_with_progress(run_daily, progress, warnings, report_first=None):
     init_database()
     client = get_game_client(reload_config=True, account='main')
     alt = get_game_client(reload_config=True, account='alt')
     client.login(attempts=3, force=True)
 
+    # Temporary cross-reset session check for the scheduled job only.
+    if run_daily:
+        logged_in = time.time()
+        reset = round(logged_in / 86400) * 86400  # nearest UTC midnight
+        if logged_in < reset:
+            time.sleep(reset - logged_in)
+        started = time.time()
+
+    def first_result(result, error):
+        session = '跨日旧会话' if logged_in < reset else '登录完成时已过整点，未测到旧会话'
+        stamp = time.strftime('%H:%M:%S', time.gmtime(started + 8 * 3600))
+        if error is not None:
+            status = '失败（{}：{}），不能仅凭失败判定强制下线'.format(
+                type(error).__name__, str(error)[:150])
+        elif not isinstance(result.get('GuildWarData'), dict) or not result['GuildWarData']:
+            status = '响应缺少有效团战数据，无法判断'
+        else:
+            status = '成功'
+        report_first('{} 大号团战首次查询{}（{}）'.format(stamp, status, session))
+
     progress['大号数据查询'] = '运行中'
     war = None
     try:
         war = client.call('GuildWarHandler.QueryFullGuildWarData', {},
-                          required_key='GuildWarData')
+                          required_key='GuildWarData',
+                          on_first_result=first_result if run_daily and report_first else None)
     except Exception as exc:
         progress['大号数据查询'] = '失败：{}'.format(exc)
 
@@ -527,7 +556,10 @@ def _update_all_with_progress(run_daily, progress, warnings):
                 if battle_result[key]:
                     collection_warnings.append('{}失败 {} 条'.format(label, battle_result[key]))
     try:
-        collect_rank_equipment(alt)
+        _, failures = collect_rank_equipment(alt)
+        if failures:
+            collection_warnings.append('竞技场装备采集失败 {} 条，首条：{}'.format(
+                len(failures), failures[0]))
     except Exception as exc:
         collection_warnings.append('竞技场装备采集失败：{}'.format(exc))
     progress['小号数据采集'] = (

@@ -332,6 +332,42 @@ EQUIP_UPSERT = (
 )
 
 
+def _card_stat(prop, *, main=False):
+    if not isinstance(prop, dict):
+        return None
+    kind = prop.get('PropertyType')
+    raw = prop.get('SValue', prop.get('Value')) if main else _equipment_prop_value(prop)
+    value = num(raw, math.nan)
+    if (not isinstance(kind, str) or not kind.strip() or isinstance(raw, bool)
+            or not math.isfinite(value) or value <= 0):
+        return None
+    return kind, value
+
+
+def _card_stats(equip):
+    if not isinstance(equip, dict):
+        return None
+    main = _card_stat(equip.get('MainProp'), main=True)
+    subs = equip.get('SubProps')
+    props = subs.get('SourceValues') if isinstance(subs, dict) else None
+    if not main or not isinstance(props, list) or not 1 <= len(props) <= 4:
+        return None
+    try:
+        grade = int(equip.get('ClassLV') or 0)
+        level = int(equip.get('LV') or 0)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if len(props) < (4 if level >= 15 else grade):
+        return None
+    stats = [_card_stat(prop) for prop in props]
+    if None in stats or len({kind for kind, _ in stats}) != len(stats):
+        return None
+    # Redacted responses may retain only flat and percentage HP.
+    if all(kind in ('HPValue', 'HPRate') for kind, _ in stats):
+        return None
+    return main, stats
+
+
 def card_equipment(card, cuid, name):
     pvp = ((card.get('PVPInfo') or {}).get('DefenceTeam') or {}).get('PositionRoleMap') or {}
     roles = list(pvp.values())
@@ -339,6 +375,10 @@ def card_equipment(card, cuid, name):
                  (card.get('BattleSupportData') or {}).get('RoleDataList') or [])
     for role in roles:
         for part, equip in (role.get('EquipmentMap') or {}).items():
+            stats = _card_stats(equip)
+            if stats is None:
+                continue
+            main, props = stats
             identity = equip.get('_id')
             if isinstance(identity, dict):
                 identity = identity.get('$oid') or identity.get('$id')
@@ -346,17 +386,12 @@ def card_equipment(card, cuid, name):
                 # Older snapshots can lack IDs; keep them with stable player-scoped keys.
                 digest = hashlib.sha256(json.dumps(equip, sort_keys=True).encode()).hexdigest()
                 identity = f'legacy:{cuid}:{part}:{digest}'
-            main = equip.get('MainProp') or {}
-            props = ((equip.get('SubProps') or {}).get('SourceValues') or [])
-            if len(props) > 4:
-                raise ValueError('装备副属性超过四条，拒绝截断保存')
-            props = props + [{}] * (4 - len(props))
             row = [str(identity), int(cuid), str(name), part,
                    equip.get('StaticID'), equip.get('Set'), equip.get('ClassLV'),
-                   int(equip.get('LV') or 0), main.get('PropertyType'),
-                   num(main.get('SValue'), None)]
+                   int(equip.get('LV') or 0), *main]
             for prop in props:
-                row.extend((prop.get('PropertyType', ''), num(prop.get('Value'), None)))
+                row.extend(prop)
+            row.extend(['', None] * (4 - len(props)))
             yield tuple(row)
 
 
