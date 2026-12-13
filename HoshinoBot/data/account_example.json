@@ -1,24 +1,34 @@
 {
-  "MainAccount": {
-    "Token": "大号 refreshToken",
-    "DeviceID": "大号 DeviceID",
-    "GroupIDs": [],
-    "EquipTemplates": [
-      {
-        "Set": "Speed",
-        "Part": "Necklace",
-        "MainProp": "CriticalRate",
-        "MinSubProps": {"SpeedValue": 2}
+  "Accounts": [
+    {
+      "CUID": "",
+      "Token": "大号 refreshToken",
+      "DeviceID": "大号 DeviceID",
+      "GroupIDs": {
+        "12345678": "self"
       }
-    ],
-    "SupportCUID": ""
-  },
-  "SubAccount": {
-    "Token": "小号 refreshToken",
-    "DeviceID": "小号 DeviceID",
-    "GroupIDs": [],
-    "TargetGuildID": "要查询交战对手的公会 GID",
-    "EquipTemplates": [],
-    "SupportCUID": ""
-  }
+    },
+    {
+      "CUID": "",
+      "Token": "小号 refreshToken",
+      "DeviceID": "小号 DeviceID",
+      "GroupIDs": {
+        "12345678": "self",
+        "23456789": "目标公会 GID"
+      }
+    }
+  ],
+  "EquipTemplates": [
+    {
+      "Part": ["Weapon", "Head", "Body", "Necklace", "Ring"],
+      "MinSubProps": {"SpeedValue": 5}
+    },
+    {
+      "Set": ["Speed"],
+      "Part": ["Necklace"],
+      "MainProp": ["CriticalRate"],
+      "MinSubProps": {"SpeedValue": 2}
+    }
+  ],
+  "QueryGuildWarRank": [""]
 }

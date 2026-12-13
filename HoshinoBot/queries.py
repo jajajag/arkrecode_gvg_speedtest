@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .database import (
     ALIAS_PATH, DATA_DB_PATH, MASTER_DB_PATH, connect_data, init_database,
-    meta_get, now_ms,
+    defence_panels, match_scope, now_ms,
 )
 
 RECENT_DAYS = 30
@@ -263,7 +263,7 @@ def best_speed_combo(equips, used=None):
 
 def theoretical_builds(conn, cuid):
     equips = []
-    for row in conn.execute('SELECT * FROM pvp_equips WHERE cuid=?', (int(cuid),)):
+    for row in conn.execute('SELECT * FROM gvg_equips WHERE cuid=? AND detail_lv=lv', (int(cuid),)):
         if row['equip_type'] not in SPEED_PARTS:
             continue
         speed = next((float(row[f'sub{i}_value'] or 0) for i in range(1, 5)
@@ -362,28 +362,31 @@ def format_solutions(role_ids, db_path=DATA_DB_PATH):
         conn.close()
 
 
-def resolve_player(query, conn):
+def resolve_player(query, conn, route, *others):
     query = str(query).strip()
     if not query:
         return None, '请输入玩家名或UID。'
-    latest = conn.execute('SELECT match_date FROM gvg_defence '
-                          'ORDER BY match_date DESC, id DESC LIMIT 1').fetchone()
-    if latest is None:
-        return None, '暂无团战防守数据，请先更新数据。'
-    scope = 'match_date=?'
-    args = (latest['match_date'],)
-    fields = 'id, cuid, name, avatar_role_id, match_date'
+    scopes = dict.fromkeys(match_scope(conn, r) for r in (route, *others))
+    scope = '(guild_id, match_id, own_camp, account) IN (VALUES ' + ','.join(
+        '(?,?,?,?)' for _ in scopes) + ')'
+    args = tuple(value for key in scopes for value in key)
+    fields = 'id, cuid, name, avatar_role_id, match_date, own_camp'
     if query.isdecimal():
         row = conn.execute(
-            f'SELECT {fields} FROM gvg_defence WHERE {scope} AND cuid=?', (*args, query)
+            f'SELECT {fields} FROM gvg_defence WHERE {scope} AND cuid=? '
+            'ORDER BY match_date DESC, id DESC', (*args, query)
         ).fetchone()
         if row:
             return row, None
     conn.create_function('fold_name', 1, _fold)
     for predicate in ('fold_name(name) = ?', 'instr(fold_name(name), ?) > 0'):
-        rows = conn.execute(
+        matches = conn.execute(
             f'SELECT {fields} FROM gvg_defence WHERE {scope} AND {predicate} '
-            'ORDER BY name, cuid', (*args, _fold(query))).fetchmany(13)
+            'ORDER BY match_date DESC, id DESC', (*args, _fold(query)))
+        unique = {}
+        for row in matches:
+            unique.setdefault(row['cuid'], row)
+        rows = sorted(unique.values(), key=lambda row: (row['name'], row['cuid']))
         if len(rows) == 1:
             return rows[0], None
         if rows:
@@ -392,19 +395,6 @@ def resolve_player(query, conn):
                 message += '\n匹配过多，请输入更完整的名字或UID。'
             return None, message
     return None, '最近一场团战中没有找到玩家“{}”。'.format(query)
-
-
-MAIN_PROP_LABELS = {
-    'HPValue': '生', 'HPRate': '生',
-    'AttackValue': '攻', 'AttackRate': '攻',
-    'DefenceValue': '防', 'DefenceRate': '防',
-    'SpeedValue': '速', 'CriticalRate': '暴', 'CriticalDamageRate': '爆',
-    'EffectHitRate': '命', 'ResistanceRate': '抗',
-}
-
-
-def main_prop_text(kind):
-    return MAIN_PROP_LABELS.get(kind, '?')
 
 
 def load_artifact_names(path=MASTER_DB_PATH):
@@ -434,28 +424,22 @@ def defence_role_line(row, roles, artifacts, set_names):
     sets = ''.join((str(count) if count > 1 else '') + set_names.get(key, key)
                    for key, count in Counter(filter(None, (row['sets'] or '').split(','))).items())
     details = [sets or '无成套']
-    full_stats = row['speed'] is not None
-    if not full_stats:
-        details.append(''.join(main_prop_text(row[part + '_prop'])
-                               for part in ('shoes', 'ring', 'necklace')))
     if row['artifact_id']:
         details.append('{}级{}'.format(row['artifact_lv'] if row['artifact_lv'] is not None else '?',
                                      artifacts.get(row['artifact_id'], row['artifact_id'])))
-    if full_stats:
-        details.append(
-            '{speed}速 | {hp}生 | {defence}防 | {effect_hit_pct}命 | {resistance_pct}抗'.format_map(row)
-        )
-    else:
-        details.append('{}生'.format(row['hp']))
+    details.append(
+        '{speed}速 | {hp}生 | {defence}防 | {effect_hit_pct}命 | {resistance_pct}抗 | '
+        '{equip_marks}'.format_map(row)
+    )
     return '{}：{}'.format(roles.get(row['role_id'], row['role_id']), ' | '.join(details))
 
 
-def format_defence(query, db_path=DATA_DB_PATH):
+def format_defence(query, route, *others, db_path=DATA_DB_PATH):
     conn = connect_data(db_path)
     try:
         # Keep the parent lookup and child read in one snapshot during a refresh.
         conn.execute('BEGIN')
-        player, error = resolve_player(query, conn)
+        player, error = resolve_player(query, conn, route, *others)
         if error:
             return error
         builds = theoretical_builds(conn, player['cuid'])
@@ -468,50 +452,44 @@ def format_defence(query, db_path=DATA_DB_PATH):
             '一速：{} | 二速：{}'.format(*speeds),
             '日期：{}'.format(player['match_date']),
         ]
+        panels = defence_panels(conn, player)
         for team, label in ((1, '上半'), (2, '下半')):
             lines.append('── {} ──'.format(label))
-            for row in conn.execute('SELECT * FROM gvg_defence_units '
-                                    'WHERE defence_id=? AND team=? ORDER BY pos', (player['id'], team)):
+            for row in panels[team]:
                 lines.append(defence_role_line(row, roles, artifacts, set_names))
         return '\n'.join(lines)
     finally:
         conn.close()
 
 
-# Sub-account member intelligence
-MATCH_ORDER = (
-    "CAST(substr(match_id, 1, instr(match_id, '~') - 1) AS INTEGER) DESC, "
-    "CAST(substr(match_id, instr(match_id, '~') + 1) AS INTEGER) DESC"
-)
+# Target guild member intelligence
+MATCH_ORDER = 'match_date DESC, id DESC'
 
 
-def _current_match(conn):
-    return meta_get(conn, 'sub_current_match_id') or ''
+def _current_roster(conn, route):
+    scope = match_scope(conn, route)
+    rows = conn.execute("""
+        SELECT * FROM gvg_defence WHERE guild_id=? AND match_id=? AND own_camp=? AND account=?
+        ORDER BY name, cuid
+    """, scope).fetchall()
+    return scope, rows
 
 
-def resolve_member_player(query, conn, current_only=True):
+def resolve_member_player(query, conn, route, current_only=True):
     query = str(query).strip()
     if not query:
         return None, '请输入玩家名或UID。'
     if current_only:
-        match_id = _current_match(conn)
-        if not match_id:
-            return None, '暂无小号当前团战名单，请先更新数据。'
-        rows = conn.execute(
-            'SELECT * FROM gvg_members WHERE match_id=? ORDER BY name, cuid',
-            (match_id,),
-        ).fetchall()
+        _, rows = _current_roster(conn, route)
+        if not rows:
+            return None, '暂无当前团战名单，请先更新数据。'
     else:
-        rows = conn.execute(
-            'SELECT * FROM gvg_members ORDER BY ' + MATCH_ORDER,
-        ).fetchall()
-        seen = set()
-        latest = []
-        for row in rows:
-            if row['cuid'] not in seen:
-                latest.append(row)
-                seen.add(row['cuid'])
-        rows = latest
+        gid, _, camp, account = match_scope(conn, route)
+        sql = 'SELECT * FROM gvg_defence WHERE guild_id=? AND own_camp=? AND account=?'
+        latest = {}
+        for row in conn.execute(sql + ' ORDER BY ' + MATCH_ORDER, (gid, camp, account)):
+            latest.setdefault(row['cuid'], row)
+        rows = list(latest.values())
     folded = _fold(query)
     for matches in (
             [row for row in rows if _fold(row['name']) == folded],
@@ -537,7 +515,7 @@ def normalize_speed(value):
     return '{}+'.format(lower) if match.group(4) else str(lower)
 
 
-def set_max_speed(player_query, speed, db_path=DATA_DB_PATH):
+def set_max_speed(player_query, speed, route, db_path=DATA_DB_PATH):
     normalized = normalize_speed(speed)
     if normalized is None:
         return '一速格式错误，请输入 227、265-270 或 122+。'
@@ -545,12 +523,12 @@ def set_max_speed(player_query, speed, db_path=DATA_DB_PATH):
     conn = connect_data(db_path)
     try:
         conn.execute('BEGIN IMMEDIATE')
-        player, error = resolve_member_player(player_query, conn)
+        player, error = resolve_member_player(player_query, conn, route)
         if error:
             return error
         conn.execute(
-            'UPDATE gvg_members SET max_speed=? WHERE match_id=? AND cuid=?',
-            (normalized, player['match_id'], player['cuid']),
+            'UPDATE gvg_defence SET max_speed=? WHERE id=?',
+            (normalized, player['id']),
         )
         conn.commit()
         return '已更新 {} 的一速：{}'.format(player['name'], normalized)
@@ -561,7 +539,7 @@ def set_max_speed(player_query, speed, db_path=DATA_DB_PATH):
         conn.close()
 
 
-def resolve_member_info_target(text, db_path=DATA_DB_PATH):
+def resolve_member_info_target(text, route, db_path=DATA_DB_PATH):
     """Find the longest player name that leaves at least one information word."""
     conn = connect_data(db_path)
     try:
@@ -572,7 +550,7 @@ def resolve_member_info_target(text, db_path=DATA_DB_PATH):
         errors = []
         for split_at in range(len(matches) - 1, 0, -1):
             query = text[:matches[split_at - 1].end()].strip()
-            player, error = resolve_member_player(query, conn)
+            player, error = resolve_member_player(query, conn, route)
             if player is not None:
                 return dict(player), matches[split_at].start(), None
             errors.append(error)
@@ -581,7 +559,7 @@ def resolve_member_info_target(text, db_path=DATA_DB_PATH):
         conn.close()
 
 
-def set_member_info(player, info, db_path=DATA_DB_PATH):
+def set_member_info(player, info, route, db_path=DATA_DB_PATH):
     info = str(info).strip()
     if not info:
         return '信息内容不能为空。'
@@ -590,11 +568,9 @@ def set_member_info(player, info, db_path=DATA_DB_PATH):
     try:
         conn.execute('BEGIN IMMEDIATE')
         try:
-            if _current_match(conn) != player['match_id']:
-                return '团战场次已变化，请重新输入信息。'
             cursor = conn.execute(
-                'UPDATE gvg_members SET info=? WHERE match_id=? AND cuid=?',
-                (info, player['match_id'], player['cuid']),
+                'UPDATE gvg_defence SET info=? WHERE guild_id=? AND match_id=? AND own_camp=? AND account=? AND id=?',
+                (info, *match_scope(conn, route), player['id']),
             )
             if cursor.rowcount != 1:
                 return '玩家已不在当前团战名单中，请重新输入。'
@@ -607,37 +583,96 @@ def set_member_info(player, info, db_path=DATA_DB_PATH):
         conn.close()
 
 
-def format_member_history(player_query, db_path=DATA_DB_PATH, limit=5):
+def _lineup(rows):
+    """Require both complete halves, including positions, before claiming a match."""
+    if len(rows) != 6 or Counter(r['team'] for r in rows) != {1: 3, 2: 3}:
+        return None
+    if any(not r['role_id'] for r in rows):
+        return None
+    return tuple(sorted((r['team'], r['pos'], r['role_id']) for r in rows))
+
+
+def format_guild_history(route, db_path=DATA_DB_PATH):
     conn = connect_data(db_path)
     try:
         conn.execute('BEGIN')
-        player, error = resolve_member_player(player_query, conn, current_only=False)
+        (gid, match, camp, account), players = _current_roster(conn, route)
+        if not players:
+            return '暂无当前团战名单，请先更新数据。'
+        # A note and matching formation must come from the same historical defence.
+        units = defaultdict(list)
+        histories = defaultdict(set)
+        for row in conn.execute("""
+            SELECT d.id, d.cuid, d.match_id, u.team, u.pos, u.role_id
+            FROM gvg_defence AS current
+            JOIN gvg_defence AS d ON d.guild_id=current.guild_id AND d.account=current.account
+                AND d.own_camp=current.own_camp AND d.cuid=current.cuid
+            LEFT JOIN gvg_defence_units AS u ON u.defence_id=d.id
+            WHERE current.guild_id=? AND current.match_id=? AND current.own_camp=? AND current.account=?
+              AND (d.id=current.id OR (d.match_date<=current.match_date AND trim(d.info)<>''))
+        """, (gid, match, camp, account)):
+            if row['team'] is not None:
+                units[row['id']].append(row)
+            if row['match_id'] != match:
+                histories[row['cuid']].add(row['id'])
+    finally:
+        conn.close()
+
+    same, other, missing = [], [], []
+    names = Counter(p['name'] for p in players)
+    for player in players:
+        name = player['name']
+        if names[name] > 1:
+            name += f"（{player['cuid']}）"
+        history = histories.get(player['cuid'])
+        if not history:
+            missing.append(name)
+            continue
+        current = _lineup(units[player['id']])
+        if current and any(current == _lineup(units[uid]) for uid in history):
+            same.append(name)
+        else:
+            other.append(name)
+    guild = players[0]['enemy_name'] or '当前对手'
+    lines = [f'当前对战：{guild}，{len(same) + len(other)}人有历史情报']
+    for label, group in (('疑似没换防', same), ('有历史情报', other),
+                         ('无历史情报', missing)):
+        lines.append(f'{label}（{len(group)}人）：' + ('、'.join(group) or '无'))
+    return '\n'.join(lines)
+
+
+def format_member_history(player_query, route, db_path=DATA_DB_PATH, limit=5):
+    conn = connect_data(db_path)
+    try:
+        conn.execute('BEGIN')
+        player, error = resolve_member_player(player_query, conn, route, current_only=False)
         if error:
             return error
         rows = conn.execute('''
-            SELECT match_id, match_date, guild_name, info
-            FROM gvg_members
-            WHERE cuid=? AND match_id<>? AND info IS NOT NULL AND trim(info)<>''
+            SELECT match_date, enemy_name, info
+            FROM gvg_defence
+            WHERE guild_id=? AND match_id IS NOT ? AND own_camp=? AND account=? AND cuid=?
+              AND info IS NOT NULL AND trim(info)<>''
             ORDER BY ''' + MATCH_ORDER + ' LIMIT ?',
-            (player['cuid'], _current_match(conn), int(limit)),
+            (*match_scope(conn, route), player['cuid'], int(limit)),
         ).fetchall()
         if not rows:
             return '{} 暂无历史信息。'.format(player['name'])
-        lines = ['{} 的最近{}次历史信息：'.format(player['name'], len(rows))]
+        lines = ['{}的最近{}次历史信息：'.format(player['name'], len(rows))]
         for index, row in enumerate(rows, 1):
-            lines.append('{}. {}（{}）对阵{}\n{}'.format(
-                index, row['match_date'], row['match_id'],
-                row['guild_name'], row['info']))
+            guild = (row['enemy_name'] or '').strip()
+            suffix = f'（{guild}）' if guild else ''
+            lines.append(f"{index}. {row['match_date']}{suffix}\n{row['info']}")
         return '\n'.join(lines)
     finally:
         conn.close()
 
 
-def format_member_player(player_query, db_path=DATA_DB_PATH):
+def format_member_player(player_query, route, db_path=DATA_DB_PATH):
     conn = connect_data(db_path)
     try:
         conn.execute('BEGIN')
-        player, error = resolve_member_player(player_query, conn)
+        player, error = resolve_member_player(player_query, conn, route)
         if error:
             return error
         roles = _role_name_map()
@@ -653,19 +688,20 @@ def format_member_player(player_query, db_path=DATA_DB_PATH):
         conn.close()
 
 
-def format_member_solutions(role_ids, db_path=DATA_DB_PATH):
+def format_member_solutions(role_ids, route, db_path=DATA_DB_PATH):
     target = tuple(sorted(role_ids))
     if len(target) != 3 or len(set(target)) != 3:
         return '请输入三个不同角色。'
     conn = connect_data(db_path)
     try:
         conn.execute('BEGIN')
-        if not _current_match(conn):
-            return '暂无小号当前团战信息，请先更新数据。'
-        our_guild = meta_get(conn, 'sub_target_guild_name') or ''
-        enemy_guild = meta_get(conn, 'sub_enemy_guild_name') or ''
-        if not our_guild or not enemy_guild:
-            return '暂无小号当前交战双方信息，请先更新数据。'
+        matchup = conn.execute(
+            'SELECT guild_name, enemy_name FROM gvg_defence '
+            'WHERE guild_id=? AND match_id=? AND own_camp=? AND account=? LIMIT 1', match_scope(conn, route)
+        ).fetchone()
+        if not matchup or not all(matchup):
+            return '暂无当前交战双方信息，请先更新数据。'
+        our_guild, enemy_guild = matchup
         roles = _role_name_map()
         title = '防守：' + '+'.join(roles.get(role, role) for role in target)
         sections = []

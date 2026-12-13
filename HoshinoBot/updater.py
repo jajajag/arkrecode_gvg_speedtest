@@ -1,4 +1,5 @@
 import json
+import random
 import re
 import threading
 import time
@@ -15,22 +16,21 @@ from .api import (
     query_member_logs,
     query_guild,
     query_top_guilds,
-    query_pvp_ranks,
+    list_accounts,
+    update_accounts,
+    SELF_GUILD,
 )
 from .database import (
     ALIAS_PATH,
     DATA_DB_PATH,
     MASTER_DB_PATH,
     connect_data,
-    clear_current_member_match,
     existing_battle_ids,
     init_database,
-    meta_get,
-    meta_set,
     save_battle_rows,
     save_defence_match,
-    save_member_match,
     save_player_equipment,
+    today,
 )
 from .daily import run_daily_cleanup, run_pvp_rewards
 from .master import update_master_db
@@ -77,13 +77,14 @@ ALIAS_URL = (
 )
 
 
-def collect_defences(data, db_path=DATA_DB_PATH):
+def collect_defences(data, account, match_id, db_path=DATA_DB_PATH):
     war = data.get('GuildWarData')
     if not isinstance(war, dict):
         raise GameRequestError('团战响应缺少有效 GuildWarData，无法判断开战状态')
     def guild(camp):
         info = (camp or {}).get('GuildInfo') or {}
-        return {'id': oid(info.get('_id')), 'name': str(info.get('Name') or '')}
+        return {'id': oid(info.get('_id') or info.get('GuildID') or (camp or {}).get('GuildID')),
+                'name': str(info.get('Name') or '')}
     my_camp = war.get('MyCampData') or {}
     our = guild(my_camp)
     if not our['name']:
@@ -103,13 +104,14 @@ def collect_defences(data, db_path=DATA_DB_PATH):
         members.append(member)
     if members and not enemy['name']:
         raise GameRequestError('敌方防守存在但缺少公会信息')
+    route = (account, SELF_GUILD)
     if players:
-        save_defence_match(players, db_path)
+        save_defence_match(route, match_id, our, enemy, players, db_path)
     else:
         own_players = my_camp.get('PlayerInfoList') or []
         if not isinstance(own_players, list):
             raise GameRequestError('我方防守列表格式异常')
-        save_defence_match([
+        save_defence_match(route, match_id, our, enemy, [
             player for player in own_players
             if (player.get('PlayerInfo') or {}).get('CUID') is not None
             and isinstance(player.get('DefenceTeamData'), dict)
@@ -126,28 +128,12 @@ def collect_equipment(client, members, db_path=DATA_DB_PATH):
                                {'CUID': member['cuid']}, required_key='BattleSupportData')
             if not isinstance(card.get('PVPInfo'), dict):
                 raise GameRequestError('玩家卡缺少竞技场防守数据')
-            save_player_equipment(card, member['cuid'], member['name'], db_path)
+            save_player_equipment(card, member['cuid'], db_path)
             saved += 1
         except Exception as exc:
             failures.append('装备采集 {}（{}）失败：{}'.format(
                 member['name'], member['cuid'], exc))
     return saved, failures
-
-
-def collect_rank_equipment(client, db_path=DATA_DB_PATH):
-    rows = query_pvp_ranks(client)
-    members = {}
-    failures = []
-    for item in rows[:100]:
-        info = item.get('PlayerInfo') if isinstance(item, dict) else None
-        try:
-            cuid = int(info['CUID'])
-        except (KeyError, TypeError, ValueError):
-            failures.append('竞技场排名缺少有效 CUID')
-            continue
-        members[cuid] = dict(cuid=cuid, name=info.get('Name') or str(cuid))
-    saved, errors = collect_equipment(client, members.values(), db_path)
-    return saved, failures + errors
 
 
 def guild_members(guild_data):
@@ -192,11 +178,26 @@ def partial_enemy_guild_id(data):
     return ''
 
 
-def collect_target_members(client, war_data=None, db_path=DATA_DB_PATH):
-    target_id = str(client.config.get('TargetGuildID') or
-                    client.config.get('GuildID') or '').strip()
-    if not target_id:
-        raise GameRequestError('SubAccount 缺少 TargetGuildID')
+def _roster_roles(member):
+    """Partial guild responses expose role IDs, not reliable equipment or stats."""
+    defence = member.get('DefenceTeamData')
+    if not isinstance(defence, dict):
+        return []
+    roles = []
+    for team, key in enumerate(('FirstTeam', 'SecondTeam'), 1):
+        side = defence.get(key)
+        positions = side.get('PositionRoleMap') if isinstance(side, dict) else None
+        if not isinstance(positions, dict) or len(positions) > 3:
+            continue
+        for pos, role in positions.items():
+            role_id = role.get('StaticID') if isinstance(role, dict) else None
+            if role_id and str(pos).isdecimal() and str(role_id).strip():
+                roles.append((team, int(pos), str(role_id).strip()))
+    return roles
+
+
+def collect_target_members(client, target_id, match_id, db_path=DATA_DB_PATH):
+    route = (client.account, target_id)
     target_data = query_guild(client, target_id)
     target = partial_guild_info(target_data)
     if not target['name']:
@@ -204,13 +205,12 @@ def collect_target_members(client, war_data=None, db_path=DATA_DB_PATH):
     target['id'] = target['id'] or target_id
     enemy_id = partial_enemy_guild_id(target_data)
     if not enemy_id:
-        clear_current_member_match(db_path)
+        save_defence_match(route, match_id, target, {}, [], db_path)
         return {'target': target['name'], 'enemy': None,
-                'members': 0, 'match_id': None}
-    if war_data is None:
-        war_data = client.call('GuildWarHandler.QueryFullGuildWarData', {},
-                               required_key='GuildWarData')
-    match_id = current_match_id(war_data)
+                'members': 0, 'lineups': 0, 'match_id': None}
+    # A roster-only account must never fetch its own private defence.
+    if not match_id:
+        match_id = today()
     enemy_data = query_guild(client, enemy_id)
     enemy = partial_guild_info(enemy_data)
     if not enemy['name']:
@@ -222,16 +222,13 @@ def collect_target_members(client, war_data=None, db_path=DATA_DB_PATH):
         cuid = player.get('CUID')
         if cuid is None:
             raise GameRequestError('对手公会成员缺少 CUID')
-        members.append({
-            'cuid': int(cuid),
-            'name': str(player.get('Name') or cuid),
-            'avatar_role_id': str(player.get('LeaderSID') or ''),
-        })
+        members.append({'PlayerInfo': player, 'DefenceRoles': _roster_roles(item)})
     if not members:
         raise GameRequestError('对手公会没有成员数据')
-    save_member_match(match_id, target, enemy, members, db_path)
+    save_defence_match(route, match_id, target, enemy, members, db_path)
     return {'target': target['name'], 'enemy': enemy['name'],
-            'members': len(members), 'match_id': match_id}
+            'members': len(members), 'match_id': match_id,
+            'lineups': sum(len(m['DefenceRoles']) == 6 for m in members)}
 
 
 def collect_gvg_battle_refs(client, guild_data_list):
@@ -374,23 +371,7 @@ def update_aliases(path=ALIAS_PATH, session=None):
 
 
 def update_master(bulletin, http):
-    conn = connect_data()
-    try:
-        current_catalog = meta_get(conn, 'master_catalog')
-    finally:
-        conn.close()
-    catalog, changed = update_master_db(
-        bulletin,
-        MASTER_DB_PATH,
-        current_catalog=current_catalog,
-        session=http,
-    )
-    conn = connect_data()
-    try:
-        meta_set(conn, 'master_catalog', catalog)
-        conn.commit()
-    finally:
-        conn.close()
+    _, changed = update_master_db(bulletin, MASTER_DB_PATH, session=http)
     return changed
 
 
@@ -412,41 +393,10 @@ def cleanup_account(client):
         return '失败：{}'.format(exc)
 
 
-def _update_all_sync(run_daily=False, report_first=None):
-    progress = {
-        '大号数据查询': '未执行',
-        '大号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
-        '小号日常': '未执行' if run_daily else '未执行（本次仅更新数据）',
-        '小号目标名单': '未执行',
-        '小号数据采集': '未执行',
-    }
-    warnings = []
-    try:
-        result = _update_all_with_progress(run_daily, progress, warnings, report_first)
-    except Exception as exc:
-        running = [name for name, status in progress.items() if status == '运行中']
-        for name in running:
-            progress[name] = '失败：{}'.format(exc)
-        if not running:
-            warnings.append('错误：{}'.format(exc))
-        result = {'warnings': warnings, 'failed': True}
-    result['progress'] = progress
-    return result
-
-
-def _update_all_with_progress(run_daily, progress, warnings, report_first=None):
-    init_database()
-    client = get_game_client(reload_config=True, account='main')
-    alt = get_game_client(reload_config=True, account='alt')
-    client.login(attempts=3, force=True)
-
+def _query_war(client, logged_in, report_first=None):
     # Temporary cross-reset session check for the scheduled job only.
-    if run_daily:
-        logged_in = time.time()
-        reset = round(logged_in / 86400) * 86400  # nearest UTC midnight
-        if logged_in < reset:
-            time.sleep(reset - logged_in)
-        started = time.time()
+    started = time.time()
+    reset = int(started // 86400) * 86400
 
     def first_result(result, error):
         session = '跨日旧会话' if logged_in < reset else '登录完成时已过整点，未测到旧会话'
@@ -458,17 +408,14 @@ def _update_all_with_progress(run_daily, progress, warnings, report_first=None):
             status = '响应缺少有效团战数据，无法判断'
         else:
             status = '成功'
-        report_first('{} 大号团战首次查询{}（{}）'.format(stamp, status, session))
+        report_first('{} {} 团战首次查询{}（{}）'.format(stamp, client.account, status, session))
 
-    progress['大号数据查询'] = '运行中'
-    war = None
-    try:
-        war = client.call('GuildWarHandler.QueryFullGuildWarData', {},
-                          required_key='GuildWarData',
-                          on_first_result=first_result if run_daily and report_first else None)
-    except Exception as exc:
-        progress['大号数据查询'] = '失败：{}'.format(exc)
+    return client.call('GuildWarHandler.QueryFullGuildWarData', {},
+                       required_key='GuildWarData',
+                       on_first_result=first_result if report_first else None)
 
+
+def _refresh_resources(warnings):
     master_changed = False
     alias_count = 0
     with requests.Session() as download_session:
@@ -483,88 +430,116 @@ def _update_all_with_progress(run_daily, progress, warnings, report_first=None):
         except Exception as exc:
             warnings.append('角色别名表下载失败：{}'.format(exc))
 
-    # Saving defences uses the master database to calculate HP.
-    our_guild = enemy_guild = None
-    members = []
-    if war is not None:
+    warnings.append('别名 {} 条，master.db {}'.format(
+        alias_count, '已更新' if master_changed else '未更新'))
+
+
+def _collect_own_war(client, war, match_id, lines):
+    ours, enemy, members = collect_defences(war, client.account, match_id)
+    if not members:
+        lines.append(f"{ours['name']} 暂无对手")
+        return
+    saved, failures = collect_equipment(client, members)
+    lines.append("{} vs {}，装备采集 {}/{} 人".format(
+        ours['name'], enemy['name'], saved, len(members)))
+    lines.extend(failures)
+
+
+def _collect_battles(client, war, lines):
+    pause = gvg_collection_pause(war)
+    if pause:
+        lines.append(pause)
+        return
+    guilds = query_top_guilds(client)
+    result = update_gvg_battles(client, guilds)
+    lines.append("前排团 {} 个，团战战斗新增 {} 场".format(len(guilds), result['saved']))
+    for key, label in (('member_failures', '成员日志'), ('detail_failures', '战斗详情'),
+                       ('parse_failures', '战斗解析')):
+        if result[key]:
+            lines.append('{}失败 {} 条'.format(label, result[key]))
+
+
+def _update_all_sync(run_daily=False, report_first=None):
+    init_database()
+    reports = {}
+    shared = []
+    accounts, pool = update_accounts()
+    collectors = []
+    season_data = None
+    resources_ready = False
+    match_id = None
+    for cuid in accounts:
+        lines = reports[cuid] = []
         try:
-            our_guild, enemy_guild, members = collect_defences(war)
-            progress['大号数据查询'] = '正常'
+            client = get_game_client(reload_config=True, account=cuid)
+            client.login(attempts=3, force=True)
         except Exception as exc:
-            progress['大号数据查询'] = '失败：{}'.format(exc)
+            lines.append(f'登录失败：{exc}')
+            continue
 
-    if run_daily:
-        progress['大号日常'] = cleanup_account(client)
-
-    progress['小号数据采集'] = '运行中'
-    try:
-        alt.login(attempts=3, force=True)
-    except Exception:
+        logged_in = time.time()
+        if client.account != cuid:
+            reports[client.account] = reports.pop(cuid)
+            lines.append(f'已将配置 CUID 从 {cuid} 更新为 {client.account}')
+        if cuid in pool:
+            collectors.append((client, logged_in))
         if run_daily:
-            progress['小号日常'] = '未执行（登录失败）'
-        raise
-    progress['小号目标名单'] = '运行中'
-    target_result = None
-    try:
-        target_result = collect_target_members(alt, war)
-        progress['小号目标名单'] = '正常'
-    except Exception as exc:
-        progress['小号目标名单'] = '失败：{}'.format(exc)
+            remaining = 86400 - logged_in % 86400
+            if remaining <= 10:
+                time.sleep(remaining)
+        targets = dict.fromkeys(client.config.get('GroupIDs', {}).values())
+        war = None
+        if SELF_GUILD in targets:
+            try:
+                war = _query_war(client, logged_in, report_first if run_daily else None)
+                if not isinstance(war.get('GuildWarData'), dict):
+                    war = None
+                    raise GameRequestError('团战响应缺少有效 GuildWarData')
+            except Exception as exc:
+                lines.append(f'团战查询失败：{exc}')
+            report_first = None
+            if war:
+                if war['GuildWarData'].get('ServerInfo'):
+                    season_data = war
+                try:
+                    match_id = current_match_id(war)
+                except GameRequestError:
+                    match_id = None
+        if not resources_ready:
+            _refresh_resources(shared)
+            resources_ready = True
 
-    if run_daily:
-        progress['小号日常'] = cleanup_account(alt)
+        for target in targets:
+            try:
+                if target == SELF_GUILD:
+                    if war is not None:
+                        _collect_own_war(client, war, match_id, lines)
+                else:
+                    result = collect_target_members(
+                        client, target, match_id)
+                    lines.append('{} vs {}，名单 {} 人，返回完整六人阵容 {} 人'.format(
+                        result['target'], result['enemy'] or '暂无对手',
+                        result['members'], result['lineups']))
+            except Exception as exc:
+                lines.append(f'{target} 采集失败：{exc}')
 
-    result = {
-        'our_guild': our_guild['name'] if our_guild else None,
-        'enemy_guild': None,
-        'members': None,
-        'battles': None,
-        'ranked_guilds': None,
-        'aliases': alias_count,
-        'master_changed': master_changed,
-        'warnings': warnings,
-    }
-    if target_result:
-        result.update({
-            'target_guild': target_result['target'],
-            'target_enemy': target_result['enemy'],
-            'target_members': target_result['members'],
-            'target_match_id': target_result['match_id'],
-        })
-
-    collection_warnings = []
-    if progress['大号数据查询'] != '正常':
-        collection_warnings.append('大号防守查询失败，跳过对手装备采集')
-    elif members:
-        result['enemy_guild'] = enemy_guild['name']
-        result['members'] = len(members)
-        saved, failures = collect_equipment(alt, members)
-        result['equipment'] = saved
-        collection_warnings.extend(failures)
-    elif war is not None:
-        pause = gvg_collection_pause(war)
-        if pause:
-            result['gvg_collection_pause'] = pause
-        else:
-            ranked_guilds = query_top_guilds(alt)
-            result['ranked_guilds'] = len(ranked_guilds)
-            battle_result = update_gvg_battles(alt, ranked_guilds)
-            result['battles'] = battle_result['saved']
-            for key, label in (('member_failures', '成员日志'),
-                               ('detail_failures', '战斗详情'),
-                               ('parse_failures', '战斗解析')):
-                if battle_result[key]:
-                    collection_warnings.append('{}失败 {} 条'.format(label, battle_result[key]))
-    try:
-        _, failures = collect_rank_equipment(alt)
-        if failures:
-            collection_warnings.append('竞技场装备采集失败 {} 条，首条：{}'.format(
-                len(failures), failures[0]))
-    except Exception as exc:
-        collection_warnings.append('竞技场装备采集失败：{}'.format(exc))
-    progress['小号数据采集'] = (
-        '；'.join(collection_warnings) or '正常')
-    return result
+        if run_daily:
+            lines.append('日常：' + cleanup_account(client))
+        if not lines:
+            lines.append('未配置群，跳过群数据采集')
+    if collectors:
+        collector, login_time = random.choice(collectors)
+        shared.append(f'前20采集账号：{collector.account}')
+        try:
+            # Season timing is server-wide. Only fetch it separately if no self query supplied it.
+            if season_data is None:
+                season_data = _query_war(collector, login_time)
+            _collect_battles(collector, season_data, shared)
+        except Exception as exc:
+            shared.append(f'前20采集失败：{exc}')
+    elif pool:
+        shared.append('前20采集跳过：候选账号均未登录成功')
+    return {'accounts': reports, 'shared': shared}
 
 
 def run_daily_sync():
@@ -572,24 +547,25 @@ def run_daily_sync():
         raise GameRequestError('已有日常或数据采集任务运行中')
     try:
         summaries = []
-        for account, label in (('main', '大号'), ('alt', '小号')):
+        for account in list_accounts():
             try:
                 client = get_game_client(reload_config=True, account=account)
                 client.login(attempts=3, force=True)
+                account = client.account
                 status = cleanup_account(client)
             except Exception as exc:
                 status = '失败：{}'.format(exc)
-            summaries.append('{}日常：{}'.format(label, status))
+            summaries.append('{}日常：{}'.format(account, status))
         return {'summary': '\n'.join(summaries)}
     finally:
         WORKFLOW_LOCK.release()
 
 
-def run_pvp_rewards_sync(db_path=DATA_DB_PATH):
+def run_pvp_rewards_sync():
     if not WORKFLOW_LOCK.acquire(blocking=False):
         return [], []
     try:
-        return run_pvp_rewards(db_path)
+        return run_pvp_rewards()
     finally:
         WORKFLOW_LOCK.release()
 
@@ -599,44 +575,7 @@ def daily_result_text(result):
 
 
 def update_result_text(result):
-    progress = result['progress']
-    failed = result.get('failed') or any(
-        status.startswith('失败') for status in progress.values())
-    lines = ['团战任务结束（有失败）' if failed else '团战任务完成']
-    lines.extend('{}：{}'.format(name, status) for name, status in progress.items())
-    if 'our_guild' in result:
-        lines.append(update_details_text(result))
-    lines.extend(result['warnings'])
-    return '\n'.join(lines)
-
-
-def update_details_text(result):
-    parts = []
-    if result.get('enemy_guild'):
-        parts.append('当前对战 {} vs {}'.format(
-            result['our_guild'], result['enemy_guild']))
-    elif not result.get('our_guild'):
-        parts.append('大号防守数据查询失败')
-    else:
-        parts.append('今日未开启团战')
-    if result.get('target_guild'):
-        if result.get('target_enemy'):
-            parts.append('小号目标 {} vs {}（{}，{} 人）'.format(
-                result['target_guild'], result['target_enemy'],
-                result['target_match_id'], result['target_members']))
-        else:
-            parts.append('小号目标 {} 暂无对手'.format(result['target_guild']))
-    if result['ranked_guilds'] is not None:
-        parts.append('前排团 {} 个'.format(result['ranked_guilds']))
-    if result['members'] is not None:
-        parts.append('敌方成员 {} 人'.format(result['members']))
-    if result['battles'] is not None:
-        parts.append('团战战斗新增 {} 场'.format(result['battles']))
-    if result.get('gvg_collection_pause'):
-        parts.append(result['gvg_collection_pause'])
-    if 'equipment' in result:
-        parts.append('装备采集 {} 人'.format(result['equipment']))
-    parts.append('别名 {} 条'.format(result['aliases']))
-    parts.append('master.db {}'.format(
-        '已更新' if result['master_changed'] else '无需更新'))
-    return '团战数据更新完成：' + '，'.join(parts)
+    lines = ['团战任务结束']
+    for name, statuses in result['accounts'].items():
+        lines.append('{}：{}'.format(name, '；'.join(statuses)))
+    return '\n'.join(lines + result['shared'])

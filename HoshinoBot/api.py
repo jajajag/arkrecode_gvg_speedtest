@@ -56,69 +56,100 @@ def _read_account_file(path):
     return config
 
 
-ACCOUNT_KEYS = {'main': 'MainAccount', 'alt': 'SubAccount'}
+SELF_GUILD = 'self'
 
 
-def account_key(account):
-    if account not in ACCOUNT_KEYS:
-        raise ConfigError('未知账号：{}'.format(account))
-    return ACCOUNT_KEYS[account]
+def _accounts(config):
+    rows = config.get('Accounts')
+    if not isinstance(rows, list) or not rows:
+        raise ConfigError('Accounts 必须是非空列表')
+    accounts = {}
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ConfigError(f'Accounts 第 {index} 项必须是对象')
+        cuid = str(row.get('CUID', ''))
+        if not cuid:
+            # Temporary key for credential refresh before the first successful login.
+            cuid = f'账号#{index}'
+            raise ConfigError('CUID 可留空，填写时必须是唯一的正整数')
+        groups = row.get('GroupIDs', {})
+        if not isinstance(groups, dict):
+            raise ConfigError(f'{cuid} 的 GroupIDs 必须是群号到 self 或公会 GID 的字典')
+        for group, target in groups.items():
+            if not group.isdecimal() or str(int(group)) != group or int(group) <= 0:
+                raise ConfigError(f'群号 {group} 无效')
+            if not isinstance(target, str) or not target.strip() or target != target.strip():
+                raise ConfigError(f'群 {group} 缺少有效的 self 或公会 GID')
+        accounts[cuid] = row
+    return accounts
 
 
-def load_config(path=ACCOUNT_PATH, account='main'):
+def list_accounts(path=ACCOUNT_PATH):
+    with _ACCOUNT_FILE_LOCK:
+        return _accounts(_read_account_file(path))
+
+
+def update_accounts(path=ACCOUNT_PATH):
     with _ACCOUNT_FILE_LOCK:
         config = _read_account_file(path)
-    key = account_key(account)
-    selected = config.get(key)
-    if not isinstance(selected, dict):
-        raise ConfigError('account.json 缺少 {} 配置'.format(key))
+    accounts = _accounts(config)
+    pool = config.get('QueryGuildWarRank', [])
+    if not isinstance(pool, list):
+        raise ConfigError('QueryGuildWarRank 必须是列表')
+    pool = [str(value) for value in pool if value != '']
+    if any(not cuid.isdecimal() or cuid not in accounts for cuid in pool):
+        raise ConfigError('QueryGuildWarRank 必须是 Accounts 中已配置的 CUID 列表')
+    return accounts, list(dict.fromkeys(pool))
+
+
+def load_config(path=ACCOUNT_PATH, *, account):
+    with _ACCOUNT_FILE_LOCK:
+        config = _read_account_file(path)
+    selected = _accounts(config).get(str(account))
+    if selected is None:
+        raise ConfigError(f'未知账号：{account}')
     for field in ('Token', 'DeviceID'):
         if not str(selected.get(field) or '').strip():
-            raise ConfigError('{} 缺少：{}'.format(key, field))
-    return dict(selected)
+            raise ConfigError(f'{account} 缺少 {field}')
+    templates = config.get('EquipTemplates', [])
+    if not isinstance(templates, list):
+        raise ConfigError('顶层 EquipTemplates 必须是列表')
+    return {**selected, 'EquipTemplates': templates}
 
 
-def group_account(group_id, path=ACCOUNT_PATH):
-    """Return the account assigned to a QQ group, or None for other groups."""
-    with _ACCOUNT_FILE_LOCK:
-        config = _read_account_file(path)
-    groups = {}
-    for account, key in ACCOUNT_KEYS.items():
-        selected = config.get(key) or {}
-        if not isinstance(selected, dict):
-            raise ConfigError('{} 必须是 JSON 对象'.format(key))
-        group_ids = selected.get('GroupIDs', [])
-        if not isinstance(group_ids, list):
-            raise ConfigError('{} 的 GroupIDs 必须是列表'.format(key))
-        for value in group_ids:
-            if isinstance(value, bool) or not str(value).isdecimal() or int(value) <= 0:
-                raise ConfigError('{} 的 GroupIDs 包含无效群号'.format(key))
-            normalized = str(int(value))
-            if normalized in groups:
-                raise ConfigError('群 {} 在 GroupIDs 中重复配置'.format(normalized))
-            groups[normalized] = account
-    return groups.get(str(group_id))
+def group_accounts(group_id, path=ACCOUNT_PATH, *, include_pending=False):
+    routes = []
+    for cuid, row in list_accounts(path).items():
+        target = row.get('GroupIDs', {}).get(str(group_id))
+        if target is not None and (include_pending or cuid.isdecimal()):
+            routes.append((cuid, target))
+    return routes
 
 
-def save_token(token, path=ACCOUNT_PATH, account='main'):
+def save_token(token, path=ACCOUNT_PATH, *, account, previous=None):
     """Merge only the refreshed credential; never overwrite the other account."""
     path = Path(path)
     with _ACCOUNT_FILE_LOCK:
         config = _read_account_file(path)
-        key = account_key(account)
-        selected = config.get(key)
-        if not isinstance(selected, dict):
-            raise ConfigError('account.json 缺少 {} 配置'.format(key))
+        selected = _accounts(config).get(str(account))
+        if selected is None:
+            raise ConfigError(f'未找到账号 {account}，无法保存 Token')
+        if previous is not None and selected.get('Token') != previous:
+            raise ConfigError('账号配置已变化，无法保存 Token')
         selected['Token'] = token
-        temp_path = path.with_suffix(path.suffix + '.tmp')
-        with temp_path.open('w', encoding='utf-8') as file:
-            json.dump(config, file, ensure_ascii=False, indent=2)
-        temp_path.replace(path)
+        _write_accounts(path, config)
+
+
+def _write_accounts(path, config):
+    temp_path = path.with_suffix(path.suffix + '.tmp')
+    with temp_path.open('w', encoding='utf-8') as file:
+        json.dump(config, file, ensure_ascii=False, indent=2)
+    temp_path.replace(path)
 
 
 class GameClient:
-    def __init__(self, config, account_path=ACCOUNT_PATH, session=None, account="main"):
-        self.account = account
+    def __init__(self, config, account_path=ACCOUNT_PATH, session=None, *, account=None):
+        self.account = str(account if account is not None else config['CUID'])
         self.config = config
         self.account_path = Path(account_path)
         self.http = session or requests.Session()
@@ -206,8 +237,8 @@ class GameClient:
         login_id = token_payload['userId']
         login_token = token_payload['accessToken']
         refresh_token = token_payload['refreshToken']
+        save_token(refresh_token, self.account_path, account=self.account, previous=self.config['Token'])
         self.config['Token'] = refresh_token
-        save_token(refresh_token, self.account_path, self.account)
 
         result = self._send_route('AccountHandler.Login', {
             'LoginID': login_id,
@@ -223,8 +254,33 @@ class GameClient:
         self.cuid = account_info.get('CUID')
         if not self.aid or not self.session_id or self.cuid is None:
             raise GameRequestError('登录响应缺少 AID、SessionID 或 CUID')
+        if str(self.cuid) != self.account:
+            self._sync_cuid()
         self.login_data = result
         return result
+
+    def _sync_cuid(self):
+        old, new = self.account, str(self.cuid)
+        if not new.isascii() or not new.isdecimal() or new.startswith('0'):
+            raise GameRequestError('登录返回的 CUID 无效')
+        with _SHARED_CLIENT_LOCK, _ACCOUNT_FILE_LOCK:
+            config = _read_account_file(self.account_path)
+            accounts = _accounts(config)
+            row = accounts.get(old)
+            if not row or row.get('Token') != self.config['Token']:
+                raise ConfigError('账号配置已变化，无法更新 CUID')
+            if new in accounts:
+                raise ConfigError(f'登录返回的 CUID {new} 已属于另一条账号配置')
+            row['CUID'] = new
+            if old.isdecimal() and 'QueryGuildWarRank' in config:
+                config['QueryGuildWarRank'] = [
+                    new if str(value) == old else value for value in config['QueryGuildWarRank']
+                ]
+            _write_accounts(self.account_path, config)
+            self.config['CUID'] = new
+            self.account = new
+            if _SHARED_CLIENTS.get(old) is self:
+                _SHARED_CLIENTS[new] = _SHARED_CLIENTS.pop(old)
 
     def login(self, attempts=3, force=False):
         with self._request_lock:
@@ -316,10 +372,11 @@ _SHARED_CLIENTS = {}
 _SHARED_CLIENT_LOCK = threading.Lock()
 
 
-def get_game_client(reload_config=False, account='main'):
+def get_game_client(reload_config=False, *, account):
     """Independent sessions backed by the same account.json."""
+    account = str(account)
     with _SHARED_CLIENT_LOCK:
-        if reload_config or account not in _SHARED_CLIENTS:
+        if reload_config or not account.isdecimal() or account not in _SHARED_CLIENTS:
             config = load_config(account=account)
             old_client = _SHARED_CLIENTS.get(account)
             if old_client is not None:
@@ -361,20 +418,6 @@ def query_top_guilds(client):
     if not guilds:
         raise GameRequestError('团战排行榜前20名中没有可查询的佣兵团')
     return guilds
-
-
-def query_pvp_ranks(client):
-    """Query rankings using RankWeek from the login response."""
-    pvp = (client.login_data or {}).get('PVPData') or {}
-    week = (pvp.get('PVPRankInfo') or {}).get('RankWeek')
-    if week is None:
-        raise GameRequestError('缺少竞技场 RankWeek，无法查询前百排名')
-    data = client.call('PVPHandler.GetPVPRankList', {'Week': week},
-                       required_key='PVPRankInfoList')
-    rows = data.get('PVPRankInfoList')
-    if not isinstance(rows, list):
-        raise GameRequestError('竞技场排名不是有效列表')
-    return rows
 
 
 def query_member_logs(client, cuid):

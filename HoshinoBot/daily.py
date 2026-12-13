@@ -1,16 +1,14 @@
 import copy
-import json
 import math
+import random
 import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .api import GameRequestError, get_game_client, oid
-from .database import (
-    DATA_DB_PATH, MASTER_DB_PATH, connect_data, meta_get, meta_set, now_ms,
-)
+from .api import GameRequestError, get_game_client, list_accounts, oid
+from .database import MASTER_DB_PATH, now_ms
 
 
 PVP_RETRY_INTERVAL = timedelta(minutes=8)
@@ -947,9 +945,11 @@ def run_npc_and_dispatch(client, login_data, team, report):
 
 
 def activity_support(client):
-    support_cuid = intv(client.config.get('SupportCUID', ''))
-    if not support_cuid:
+    candidates = [int(cuid) for cuid in list_accounts(client.account_path)
+                  if cuid.isdecimal() and cuid != client.account]
+    if not candidates:
         return None
+    support_cuid = random.choice(candidates)
     return {
         'PlayerRoleData': {
             'PlayerInfo': {'CUID': support_cuid},
@@ -1107,6 +1107,23 @@ def secret_records(login_data):
     ]
 
 
+def _matches_equip_template(template, fields, values):
+    if not isinstance(template, dict) or template.keys() - fields.keys() - {'MinSubProps'}:
+        return False
+    minimums = template.get('MinSubProps', {})
+    if not isinstance(minimums, dict) or not (minimums or template.keys() & fields.keys()):
+        return False
+    for key, actual in fields.items():
+        if key not in template:
+            continue
+        allowed = template[key]
+        if not isinstance(allowed, list) or not actual or actual not in allowed:
+            return False
+    return all(isinstance(limit, (int, float)) and not isinstance(limit, bool)
+               and math.isfinite(limit) and key in values and values[key] >= limit
+               for key, limit in minimums.items())
+
+
 def matches_shop_equipment(equip, templates):
     """两种商店共用模板，只接受85级传说（ClassLV=4）。"""
     if not isinstance(equip, dict) or equip.get('ClassLV') not in (4, '4'):
@@ -1115,11 +1132,13 @@ def matches_shop_equipment(equip, templates):
     if len(static_id) != 5 or static_id[:4] not in SHOP_EQUIPMENT_PREFIXES:
         return False
     part = SHOP_EQUIPMENT_PARTS.get(static_id[-1:])
+    if not part:
+        return False
     main_prop = get_nested(equip, 'MainProp', 'PropertyType')
     values = {}
     source_values = get_nested(equip, 'SubProps', 'SourceValues')
     if not isinstance(source_values, list):
-        return False
+        source_values = []
     for prop in source_values:
         if not isinstance(prop, dict):
             continue
@@ -1129,13 +1148,9 @@ def matches_shop_equipment(equip, templates):
             continue
         if math.isfinite(value) and isinstance(prop.get('PropertyType'), str):
             values[prop.get('PropertyType')] = value
-    return any(
-        part == template['Part'] and main_prop == template['MainProp']
-        and ('Set' not in template or equip.get('Set') == template['Set'])
-        and all(values.get(prop, float('-inf')) >= minimum
-                for prop, minimum in template['MinSubProps'].items())
-        for template in templates
-    )
+    fields = {'Part': part, 'MainProp': main_prop, 'Set': equip.get('Set')}
+    return any(_matches_equip_template(template, fields, values)
+               for template in templates or [])
 
 
 def desired_secret_item(record, templates=()):
@@ -1233,25 +1248,20 @@ def run_secret_shop(client, login_data, report, templates=None):
             return
 
 
-def reserve_rainbowshop_refresh(client, limit, db_path=DATA_DB_PATH):
-    """返回本次刷新序号，额度用完返回 False；超时仍占用一次预算。"""
-    day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    key = 'rainbow_shop_refresh_{}'.format(client.account)
-    conn = connect_data(db_path)
-    try:
-        conn.execute('BEGIN IMMEDIATE')
-        value = meta_get(conn, key)
-        state = json.loads(value) if value else {}
-        count = int(state.get('count', 0)) if state.get('day') == day else 0
-        if count < 0:
-            raise ValueError('rainbowshop刷新计数无效')
-        if count >= limit:
-            return False
-        meta_set(conn, key, json.dumps({'day': day, 'count': count + 1}))
-        conn.commit()
-        return count + 1
-    finally:
-        conn.close()
+# Daily workflows run under WORKFLOW_LOCK. These budgets reset on process restart.
+_rainbow_refreshes = {}
+_pvp_rewards = {}
+
+
+def reserve_rainbowshop_refresh(client, limit):
+    day = datetime.now(timezone.utc).date()
+    saved_day, count = _rainbow_refreshes.get(client.account, (None, 0))
+    if saved_day != day:
+        count = 0
+    if count >= limit:
+        return False
+    _rainbow_refreshes[client.account] = (day, count + 1)
+    return count + 1
 
 
 def run_rainbowshop(client, report, templates=None):
@@ -1282,14 +1292,8 @@ def run_rainbowshop(client, report, templates=None):
                 return
             # 购买成功后刷新，避免把已购买的旧列表留到下次运行。
             break
-        if refresh_limit == 0:
-            return
-        try:
-            refresh_count = reserve_rainbowshop_refresh(client, refresh_limit)
-            if not refresh_count:
-                return
-        except Exception as exc:
-            report.fail('rainbowshop刷新计数', exc)
+        refresh_count = reserve_rainbowshop_refresh(client, refresh_limit)
+        if not refresh_count:
             return
         data = safe_call(client, report, 'rainbowshop刷新',
                          'CustomEquipHandler.RefreshEquip', payload,
@@ -1373,7 +1377,7 @@ def claim_pvp_week_reward(client, data, week):
     raise GameRequestError('Weekly reward is not confirmed claimed')
 
 
-def run_pvp_rewards(db_path=DATA_DB_PATH):
+def run_pvp_rewards():
     now = datetime.now(timezone.utc)
     window = pvp_reward_window(now)
     if window is None:
@@ -1382,42 +1386,37 @@ def run_pvp_rewards(db_path=DATA_DB_PATH):
     last_round = now + PVP_RETRY_INTERVAL >= deadline
     window_id = start.date().isoformat()
     messages, entry_reports = [], []
-    conn = connect_data(db_path)
-    try:
-        for account, label in (('main', '大号'), ('alt', '小号')):
-            key = 'pvp_week_reward_' + account
-            state = json.loads(meta_get(conn, key) or '{}')
-            if state.get('window') != window_id:
-                state = {'window': window_id}
-            if state.get('done'):
-                continue
-            state.pop('next_try', None)
-            week = None
-            if datetime.now(timezone.utc) < deadline:
-                try:
-                    client = get_game_client(account=account)
-                    with client.request_deadline(deadline.timestamp()):
-                        data, week = enter_pvp(client)
-                        status = claim_pvp_week_reward(client, data, week)
-                    state['done'] = True
-                    messages.append('{}: {}'.format(account, status))
-                except Exception as exc:
-                    retry_status = 'final attempt failed' if last_round else 'retry in 8 minutes'
-                    messages.append(f'{account}: {retry_status}: {exc}')
+    for account in list_accounts():
+        state = _pvp_rewards.get(account)
+        if not state or state['window'] != window_id:
+            state = _pvp_rewards[account] = {'window': window_id}
+        if state.get('done'):
+            continue
+        week = None
+        if datetime.now(timezone.utc) < deadline:
+            try:
+                client = get_game_client(account=account)
+                with client.request_deadline(deadline.timestamp()):
+                    data, week = enter_pvp(client)
+                    if client.account != account:
+                        _pvp_rewards[client.account] = _pvp_rewards.pop(account)
+                        account = client.account
+                    status = claim_pvp_week_reward(client, data, week)
+                state['done'] = True
+                messages.append('{}: {}'.format(account, status))
+            except Exception as exc:
+                retry_status = 'final attempt failed' if last_round else 'retry in 8 minutes'
+                messages.append(f'{account}: {retry_status}: {exc}')
 
-            entry_status = state.get('entry_status')
-            if entry_status != 'confirmed':
-                if week is not None:
-                    state['entry_status'] = 'confirmed'
-                    entry_reports.append(f'{label} JJC 进场成功（第 {week} 周）')
-                elif last_round and entry_status != 'failed':
-                    state['entry_status'] = 'failed'
-                    entry_reports.append(f'{label} JJC 本周未能确认进场，重试已结束')
-                elif entry_status is None:
-                    state['entry_status'] = 'pending'
-                    entry_reports.append(f'{label} JJC 进场未确认，将继续重试')
-            meta_set(conn, key, json.dumps(state))
-            conn.commit()
-    finally:
-        conn.close()
+        entry_status = state.get('entry_status')
+        if entry_status != 'confirmed':
+            if week is not None:
+                state['entry_status'] = 'confirmed'
+                entry_reports.append(f'{account} JJC 进场成功（第 {week} 周）')
+            elif last_round and entry_status != 'failed':
+                state['entry_status'] = 'failed'
+                entry_reports.append(f'{account} JJC 本周未能确认进场，重试已结束')
+            elif entry_status is None:
+                state['entry_status'] = 'pending'
+                entry_reports.append(f'{account} JJC 进场未确认，将继续重试')
     return messages, entry_reports

@@ -4,10 +4,11 @@ import re
 
 from apscheduler.triggers.cron import CronTrigger
 
-from .api import group_account
+from .api import SELF_GUILD, group_accounts
 from .database import init_database
 from .queries import (
     format_defence,
+    format_guild_history,
     format_member_history,
     format_member_player,
     format_member_solutions,
@@ -64,19 +65,23 @@ async def run_update_job(service, bot=None, ev=None, notify_superuser=True,
             update_all_sync, run_daily=run_daily,
             report_first=report_first if run_daily else None)
         message = update_result_text(result)
-        if notify_superuser:
-            await report_to_superuser(message)
-        if bot is not None and ev is not None:
-            await bot.send(ev, message, at_sender=False)
-        else:
-            service.logger.info(message)
+        status = '团战更新结束'
     except Exception as exc:
         service.logger.exception(exc)
         message = '团战数据更新失败：\n{}'.format(exc)
-        if bot is not None and ev is not None:
-            await bot.send(ev, message, at_sender=False)
-        if notify_superuser:
-            await report_to_superuser(message)
+        status = '团战更新失败'
+    sent = False
+    if notify_superuser:
+        try:
+            sent = await report_to_superuser(message)
+        except Exception:
+            service.logger.exception('团战更新结果私信失败')
+    if not sent or bot is None:
+        service.logger.info(message)
+    if bot is not None and ev is not None:
+        # The combined report may contain private details from other groups.
+        detail = '详情已私信 Bot 主' if sent else '详情请查看 Bot 日志'
+        await bot.send(ev, f'{status}，{detail}。', at_sender=False)
 
 
 async def run_daily_job(service, bot=None, ev=None, notify_superuser=True):
@@ -94,7 +99,7 @@ async def run_daily_job(service, bot=None, ev=None, notify_superuser=True):
         await report_to_superuser(message)
 
 
-GVG_HELP_MAIN = (
+GVG_HELP_SELF = (
     '团战指令：\n'
     '团战 [作业] 角色1 角色2 角色3\n'
     '团战 [数据] 玩家名或UID\n'
@@ -102,11 +107,12 @@ GVG_HELP_MAIN = (
     '团战 清日常（仅限Bot主）\n'
     '团战 更新数据（仅限Bot主）'
 )
-GVG_HELP_SUB = (
+GVG_HELP_GUILD = (
     '团战指令：\n'
     '团战 [作业] 角色1 角色2 角色3\n'
     '团战 一速 玩家名或UID 速度\n'
     '团战 信息 玩家名或UID 内容\n'
+    '团战 历史（当前对手情报汇总）\n'
     '团战 历史 玩家名或UID\n'
     '团战 玩家名或UID\n'
     '团战 错题本 团名 [场数]\n'
@@ -118,7 +124,26 @@ GVG_HELP_SUB = (
 QUERY_LOCK = asyncio.Lock()
 
 
-def query_reply(raw, account='main', has_images=False):
+def query_reply(raw, routes, has_images=False):
+    if len(routes) > 1:
+        for route in routes:
+            prefix = f'[{route[0]}]'
+            if raw.startswith(prefix):
+                routes = [route]
+                raw = raw[len(prefix):].strip()
+                break
+    selves = [r for r in routes if r[1] == SELF_GUILD]
+    targets = {r[1]: r for r in routes if r[1] != SELF_GUILD}
+    if not raw:
+        help_text = []
+        if selves:
+            help_text.append(GVG_HELP_SELF)
+        if targets:
+            help_text.append(GVG_HELP_GUILD)
+        if len(routes) > 1:
+            help_text.append('可指定账号，例如“团战 [{}] 玩家名”。可选账号：{}'.format(
+                routes[0][0], '、'.join(name for name, _ in routes)))
+        return '\n'.join(help_text)
     if raw == '错题本' or re.match(r'错题本\s', raw):
         content = raw[len('错题本'):].strip()
         match = re.fullmatch(r'(.+?)(?:\s+(\d+))?', content)
@@ -127,27 +152,32 @@ def query_reply(raw, account='main', has_images=False):
         return format_wrongbook(match.group(1), match.group(2) or 1)
     if raw in ('防守', '胜率表') or re.match(r'(防守|胜率表)\s', raw):
         return '该指令暂不支持。'
-    if account == 'alt' and (raw == '一速' or re.match(r'一速\s', raw)):
+    own = bool(selves) and not (targets and raw.split()[0] in ('一速', '历史', '信息'))
+    if not own:
+        if len(targets) > 1:
+            return '请指定目标公会对应的账号，例如“团战 [{}] {}”。可选账号：{}'.format(
+                next(iter(targets.values()))[0], raw, '、'.join(name for name, _ in targets.values()))
+        route = next(iter(targets.values()))
+    if not own and (raw == '一速' or re.match(r'一速\s', raw)):
         content = raw[len('一速'):].strip()
         match = re.fullmatch(r'(.+?)\s+(\d{1,4}(?:-\d{1,4}|\+)?)', content)
         if not match:
             return '格式：团战 一速 玩家名或UID 227（或265-270、122+）'
-        return set_max_speed(match.group(1), match.group(2))
-    if account == 'alt' and (raw == '历史' or re.match(r'历史\s', raw)):
+        return set_max_speed(match.group(1), match.group(2), route)
+    if not own and (raw == '历史' or re.match(r'历史\s', raw)):
         query = raw[len('历史'):].strip()
-        return (format_member_history(query) if query else
-                '格式：团战 历史 玩家名或UID')
-    if account == 'alt' and (raw == '信息' or re.match(r'信息\s', raw)):
+        return format_member_history(query, route) if query else format_guild_history(route)
+    if not own and (raw == '信息' or re.match(r'信息\s', raw)):
         if has_images:
             return '当前版本的团战信息只支持文字。'
         body = raw[len('信息'):].strip()
-        player, payload_start, error = resolve_member_info_target(body)
-        return error or set_member_info(player, body[payload_start:])
-    if account == 'main' and (raw == '数据' or re.match(r'数据\s', raw)):
+        player, payload_start, error = resolve_member_info_target(body, route)
+        return error or set_member_info(player, body[payload_start:], route)
+    if own and (raw == '数据' or re.match(r'数据\s', raw)):
         query = raw[2:].strip()
-        return format_defence(query) if query else '格式：团战 数据 玩家名或UID'
-    if account == 'alt' and (raw == '数据' or re.match(r'数据\s', raw)):
-        return '小号群请用“团战 玩家名或UID”查询手动信息。'
+        return format_defence(query, *selves) if query else '格式：团战 数据 玩家名或UID'
+    if not own and (raw == '数据' or re.match(r'数据\s', raw)):
+        return '本群请用“团战 玩家名或UID”查询手动信息。'
     explicit = raw.startswith('作业')
     parts = (raw[2:].strip() if explicit else raw).split()
     if explicit or len(parts) == 3:
@@ -155,12 +185,12 @@ def query_reply(raw, account='main', has_images=False):
             return '格式：团战 [作业] 角色1 角色2 角色3'
         role_ids, error = resolve_roles(parts)
         if not error:
-            return (format_member_solutions(role_ids) if account == 'alt'
+            return (format_member_solutions(role_ids, route) if not own
                     else format_solutions(role_ids))
         if explicit:
             return error
         # A player's full name may contain spaces.
-    return format_member_player(raw) if account == 'alt' else format_defence(raw)
+    return format_member_player(raw, route) if not own else format_defence(raw, *selves)
 
 
 _REGISTERED = False
@@ -210,16 +240,13 @@ def register_gvg(service):
         if raw.startswith(('测速', '总结')):
             return
         try:
-            account = group_account(getattr(ev, 'group_id', None))
+            routes = group_accounts(getattr(ev, 'group_id', None),
+                                    include_pending=raw in ('更新数据', '清日常'))
         except Exception as exc:
             service.logger.exception(exc)
             await bot.send(ev, '团战群配置错误：{}'.format(exc), at_sender=False)
             return
-        if account is None:
-            return
-        if not raw:
-            await bot.send(ev, GVG_HELP_MAIN if account == 'main'
-                           else GVG_HELP_SUB, at_sender=False)
+        if not routes:
             return
 
         if raw == '更新数据':
@@ -230,7 +257,7 @@ def register_gvg(service):
                 return
             await bot.send(ev, '开始更新团战数据，请稍候。', at_sender=False)
             await run_update_job(
-                service, bot=bot, ev=ev, notify_superuser=False)
+                service, bot=bot, ev=ev, notify_superuser=True)
             return
 
         if raw == '清日常':
@@ -251,7 +278,7 @@ def register_gvg(service):
                      else getattr(segment, 'type', None)) == 'image'
                     for segment in ev.message)
                 message = await asyncio.to_thread(
-                    query_reply, raw, account, has_images)
+                    query_reply, raw, routes, has_images)
         except Exception as exc:
             service.logger.exception(exc)
             message = '查询失败：{}'.format(exc)

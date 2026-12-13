@@ -195,7 +195,7 @@ def _build_master_db(bundle_paths, output_path):
         conn.close()
 
 
-def _master_valid(path):
+def _master_valid(path, catalog):
     path = Path(path)
     if not path.is_file():
         return False
@@ -204,7 +204,10 @@ def _master_valid(path):
         conn = sqlite3.connect(str(path))
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
-        return {'Role', 'CHS'}.issubset(tables)
+        if not {'Role', 'CHS', '__speed_meta'}.issubset(tables):
+            return False
+        row = conn.execute("SELECT value FROM __speed_meta WHERE key='catalog_name'").fetchone()
+        return row is not None and row[0] == catalog
     except sqlite3.Error:
         return False
     finally:
@@ -212,8 +215,7 @@ def _master_valid(path):
             conn.close()
 
 
-def update_master_db(bulletin, output_path, current_catalog=None,
-                     session=None):
+def update_master_db(bulletin, output_path, session=None):
     """Update master.db atomically and keep no catalog/bundle files."""
     info = bulletin.get('Info', bulletin)
     if not isinstance(info, dict):
@@ -223,7 +225,7 @@ def update_master_db(bulletin, output_path, current_catalog=None,
     if not catalog_name or not patch_domain:
         raise RuntimeError('公告响应缺少 catalog 或补丁域名')
     output_path = Path(output_path)
-    if current_catalog == catalog_name and _master_valid(output_path):
+    if _master_valid(output_path, catalog_name):
         return catalog_name, False
 
     http = session or requests.Session()
@@ -246,5 +248,12 @@ def update_master_db(bulletin, output_path, current_catalog=None,
             bundles.append(path)
         temp_db = temp_dir / 'master.db'
         _build_master_db(bundles, temp_db)
+        conn = sqlite3.connect(temp_db)
+        try:
+            with conn:
+                conn.execute('CREATE TABLE __speed_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                conn.execute("INSERT INTO __speed_meta VALUES ('catalog_name', ?)", (catalog_name,))
+        finally:
+            conn.close()
         temp_db.replace(output_path)
     return catalog_name, True
