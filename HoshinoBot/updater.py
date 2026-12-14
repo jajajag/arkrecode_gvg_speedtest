@@ -30,7 +30,6 @@ from .database import (
     save_battle_rows,
     save_defence_match,
     save_player_equipment,
-    today,
 )
 from .daily import run_daily_cleanup, run_pvp_rewards
 from .master import update_master_db
@@ -205,12 +204,7 @@ def collect_target_members(client, target_id, match_id, db_path=DATA_DB_PATH):
     target['id'] = target['id'] or target_id
     enemy_id = partial_enemy_guild_id(target_data)
     if not enemy_id:
-        save_defence_match(route, match_id, target, {}, [], db_path)
-        return {'target': target['name'], 'enemy': None,
-                'members': 0, 'lineups': 0, 'match_id': None}
-    # A roster-only account must never fetch its own private defence.
-    if not match_id:
-        match_id = today()
+        return {'target': target['name'], 'enemy': None, 'members': 0, 'lineups': 0}
     enemy_data = query_guild(client, enemy_id)
     enemy = partial_guild_info(enemy_data)
     if not enemy['name']:
@@ -227,7 +221,7 @@ def collect_target_members(client, target_id, match_id, db_path=DATA_DB_PATH):
         raise GameRequestError('对手公会没有成员数据')
     save_defence_match(route, match_id, target, enemy, members, db_path)
     return {'target': target['name'], 'enemy': enemy['name'],
-            'members': len(members), 'match_id': match_id,
+            'members': len(members),
             'lineups': sum(len(m['DefenceRoles']) == 6 for m in members)}
 
 
@@ -370,11 +364,6 @@ def update_aliases(path=ALIAS_PATH, session=None):
     return len(aliases)
 
 
-def update_master(bulletin, http):
-    _, changed = update_master_db(bulletin, MASTER_DB_PATH, session=http)
-    return changed
-
-
 def update_all_sync(run_daily=False, report_first=None):
     if not WORKFLOW_LOCK.acquire(blocking=False):
         raise GameRequestError('已有日常或数据采集任务运行中')
@@ -421,8 +410,8 @@ def _refresh_resources(warnings):
     with requests.Session() as download_session:
         try:
             bulletin = query_bulletin(download_session)
-            master_changed = update_master(
-                bulletin, download_session)
+            _, master_changed = update_master_db(
+                bulletin, MASTER_DB_PATH, session=download_session)
         except Exception as exc:
             warnings.append('master.db 更新失败：{}'.format(exc))
         try:
@@ -468,7 +457,11 @@ def _update_all_sync(run_daily=False, report_first=None):
     season_data = None
     resources_ready = False
     match_id = None
-    for cuid in accounts:
+    # NowGuildWarID is server-wide: query accounts bound to "self" first so
+    # target-only accounts reuse the real match ID instead of today's date.
+    order = sorted(accounts, key=lambda c: SELF_GUILD not in
+                   accounts[c].get('GroupIDs', {}).values())
+    for cuid in order:
         lines = reports[cuid] = []
         try:
             client = get_game_client(reload_config=True, account=cuid)
@@ -491,7 +484,7 @@ def _update_all_sync(run_daily=False, report_first=None):
         war = None
         if SELF_GUILD in targets:
             try:
-                war = _query_war(client, logged_in, report_first if run_daily else None)
+                war = _query_war(client, logged_in, report_first)
                 if not isinstance(war.get('GuildWarData'), dict):
                     war = None
                     raise GameRequestError('团战响应缺少有效 GuildWarData')

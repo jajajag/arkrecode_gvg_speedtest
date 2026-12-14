@@ -65,7 +65,7 @@ git clone https://github.com/jajajag/arkrecode_gvg_speedtest
 pip install requests UnityPy
 ```
 
-~~4. 复制 `HoshinoBot/data/account_example.json` 为 `HoshinoBot/data/account.json`，在同一文件的 `MainAccount`、`SubAccount` 中分别填写大号、小号的 `Token`、`DeviceID` 等。~~
+4. 复制 `HoshinoBot/data/account_example.json` 为 `HoshinoBot/data/account.json`，给每个游戏账号填写 `Token` 和 `DeviceID`，`CUID` 可留空。`GroupIDs` 配置查询群的群号，`EquipTemplates` 填写商店装备模板，`QueryGuildWarRank` 用于采集前排团战对阵。
 
 5. 重启 HoshinoBot 后，发送 `团战测速` 或 `帮助团战测速` 查看用法。
 
@@ -80,7 +80,8 @@ pip install requests UnityPy
 团战 历史 玩家名或UID
 团战 错题本 团名 [场数]
 团战 玩家名或UID
-团战 更新数据（仅限Bot主））
+团战 清日常（仅限Bot主）
+团战 更新数据（仅限Bot主）
 ```
 
 团战测速示例：

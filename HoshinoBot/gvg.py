@@ -152,7 +152,10 @@ def query_reply(raw, routes, has_images=False):
         return format_wrongbook(match.group(1), match.group(2) or 1)
     if raw in ('防守', '胜率表') or re.match(r'(防守|胜率表)\s', raw):
         return '该指令暂不支持。'
-    own = bool(selves) and not (targets and raw.split()[0] in ('一速', '历史', '信息'))
+    member_command = raw.split()[0] in ('一速', '历史', '信息')
+    if member_command and not targets:
+        return '本群未绑定目标公会，不支持“{}”指令。'.format(raw.split()[0])
+    own = bool(selves) and not member_command
     if not own:
         if len(targets) > 1:
             return '请指定目标公会对应的账号，例如“团战 [{}] {}”。可选账号：{}'.format(

@@ -69,12 +69,14 @@ async def speed_test(bot, ev: CQEvent):
     # Parse the input tokens
     try:
         allies, enemies = _parse_tokens_test(raw)
-    except Exception as e:
-        await bot.finish(ev, 
-            f'输入错误，请检查输入，或发团战测速查看详细用法', at_sender=False)
-    # Compute the speeds of enemies
-    ret = await compute_speed_async(allies=allies, enemies=enemies, 
-                                    N_sample=int(1e6))
+        if not allies or not enemies:
+            raise ValueError
+        # Compute the speeds of enemies
+        ret = await compute_speed_async(allies=allies, enemies=enemies,
+                                        N_sample=int(1e6))
+    except Exception:
+        await bot.finish(ev,
+            '输入错误，请检查输入，或发团战测速查看详细用法', at_sender=False)
     lines = []
     for (enemy, enemy_min, enemy_max, mean, med, mode_int, ally_min) in ret:
         enemy = enemy[0]
@@ -132,11 +134,13 @@ async def speed_summary(bot, ev: CQEvent):
         await bot.finish(ev, sv_help, at_sender=False)
     try:
         title, allies, enemies = _parse_tokens_summary(raw)
+        if not allies or not enemies:
+            raise ValueError
+        ret = await compute_speed_async(allies=allies, enemies=enemies,
+                                        N_sample=int(1e6))
     except Exception:
-        await bot.finish(ev, 
-            f'输入错误，请检查输入，或发团战测速查看详细用法', at_sender=False)
-    ret = await compute_speed_async(allies=allies, enemies=enemies,
-                                    N_sample=int(1e6))
+        await bot.finish(ev,
+            '输入错误，请检查输入，或发团战测速查看详细用法', at_sender=False)
     # Sort by mode_int (most possible speed)
     ret = sorted(ret, key=lambda x: x[5], reverse=True)
     lines = []
@@ -158,8 +162,8 @@ async def overtake(bot, ev: CQEvent):
         percent = round(prob * 100, 2)
         await bot.send(ev,
             f'乱速的概率为：{percent}%', at_sender=False)
-    except Exception as e:
-        await bot.send(ev, f'计算错误，请检查输入数值是否正确', at_sender=False)
+    except Exception:
+        await bot.send(ev, '计算错误，请检查输入数值是否正确', at_sender=False)
 
 
 register_gvg(sv)

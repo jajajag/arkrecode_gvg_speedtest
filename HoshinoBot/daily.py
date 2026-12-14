@@ -242,19 +242,22 @@ class LoginTeamBuilder:
             camp['Name'] = setting.get('Name')
         return camp
 
-    def teams(self):
-        result = []
+    def first_team(self):
+        # Only the first usable team is needed; a broken later preset must not
+        # abort the whole daily run.
         settings = get_nested(self.login_data, 'Teams', 'Settings') or []
         for setting in settings:
-            camp = self.build_camp(setting)
+            try:
+                camp = self.build_camp(setting)
+            except GameRequestError:
+                continue
             if camp and camp.get('PositionRoleMap'):
-                result.append(camp)
-        return result
+                return camp
+        return None
 
 
 def first_team(login_data):
-    teams = LoginTeamBuilder(login_data).teams()
-    return teams[0] if teams else None
+    return LoginTeamBuilder(login_data).first_team()
 
 
 def scene_is_passed(scene):
@@ -566,15 +569,14 @@ def run_guild_support(client, login_data, report):
         )
         if result is not None:
             sups[item_id] -= 2
-    owned = {key: value for key, value in sups.items() if key != 'CUID'}
-    if owned:
-        safe_call(
-            client,
-            report,
-            '佣兵团请求',
-            'GuildHandler.RequestGuildAid',
-            {'ItemID': min(owned, key=owned.get)},
-        )
+    owned = {key: sups[key] for key in SUPPORT_ITEM_IDS}
+    safe_call(
+        client,
+        report,
+        '佣兵团请求',
+        'GuildHandler.RequestGuildAid',
+        {'ItemID': min(owned, key=owned.get)},
+    )
 
 
 def donate_guild(client, login_data, report, route, item_id, count, unit_cost):
@@ -1192,10 +1194,11 @@ def vip_shop_refresh_limit(login_data, shop, report, db_path=MASTER_DB_PATH):
         'SecretShop': 'DayRefreshStoreByDiamondCount',
         'RainbowShop': 'CustomEquipRefreshTimes',
     }
+    labels = {'SecretShop': '神秘商店', 'RainbowShop': 'rainbowshop'}
     try:
         level = int(get_nested(login_data, 'VIPInfo', 'LV'))
         if not Path(db_path).is_file():
-            raise ValueError('master.db is missing')
+            raise ValueError('缺少 master.db')
         conn = sqlite3.connect(str(db_path))
         try:
             row = conn.execute(
@@ -1205,13 +1208,13 @@ def vip_shop_refresh_limit(login_data, shop, report, db_path=MASTER_DB_PATH):
         finally:
             conn.close()
         if row is None:
-            raise ValueError('VIP level {} is missing from master.db'.format(level))
+            raise ValueError('master.db 中没有 VIP{}'.format(level))
         limit = int(row[0])
         if limit < 0:
-            raise ValueError('negative refresh allowance')
+            raise ValueError('刷新次数为负数')
         return limit
     except (TypeError, ValueError, sqlite3.Error) as exc:
-        report.fail('{} VIP refresh limit'.format(shop), exc)
+        report.fail('{}刷新次数读取失败'.format(labels[shop]), exc)
         return 0
 
 

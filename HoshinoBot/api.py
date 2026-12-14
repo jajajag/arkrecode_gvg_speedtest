@@ -71,6 +71,7 @@ def _accounts(config):
         if not cuid:
             # Temporary key for credential refresh before the first successful login.
             cuid = f'账号#{index}'
+        elif not cuid.isascii() or not cuid.isdecimal() or cuid.startswith('0') or cuid in accounts:
             raise ConfigError('CUID 可留空，填写时必须是唯一的正整数')
         groups = row.get('GroupIDs', {})
         if not isinstance(groups, dict):

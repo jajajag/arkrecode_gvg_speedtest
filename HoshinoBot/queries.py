@@ -414,10 +414,14 @@ def load_artifact_names(path=MASTER_DB_PATH):
 
 
 def load_set_names(path=MASTER_DB_PATH):
-    with sqlite3.connect(str(path)) as conn:
+    # sqlite3's context manager only commits; it does not close the connection.
+    conn = sqlite3.connect(str(path))
+    try:
         return {key: name.removesuffix('套装') for key, name in conn.execute(
             'SELECT e.ID, COALESCE(c.Value,e.Name,e.ID) FROM EquipmentSet e '
             'LEFT JOIN CHS c ON c.Key=e.Name')}
+    finally:
+        conn.close()
 
 
 def defence_role_line(row, roles, artifacts, set_names):
