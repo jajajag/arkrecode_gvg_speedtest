@@ -364,11 +364,11 @@ def update_aliases(path=ALIAS_PATH, session=None):
     return len(aliases)
 
 
-def update_all_sync(run_daily=False, report_first=None):
+def update_all_sync(run_daily=False):
     if not WORKFLOW_LOCK.acquire(blocking=False):
         raise GameRequestError('已有日常或数据采集任务运行中')
     try:
-        return _update_all_sync(run_daily, report_first)
+        return _update_all_sync(run_daily)
     finally:
         WORKFLOW_LOCK.release()
 
@@ -382,26 +382,9 @@ def cleanup_account(client):
         return '失败：{}'.format(exc)
 
 
-def _query_war(client, logged_in, report_first=None):
-    # Temporary cross-reset session check for the scheduled job only.
-    started = time.time()
-    reset = int(started // 86400) * 86400
-
-    def first_result(result, error):
-        session = '跨日旧会话' if logged_in < reset else '登录完成时已过整点，未测到旧会话'
-        stamp = time.strftime('%H:%M:%S', time.gmtime(started + 8 * 3600))
-        if error is not None:
-            status = '失败（{}：{}），不能仅凭失败判定强制下线'.format(
-                type(error).__name__, str(error)[:150])
-        elif not isinstance(result.get('GuildWarData'), dict) or not result['GuildWarData']:
-            status = '响应缺少有效团战数据，无法判断'
-        else:
-            status = '成功'
-        report_first('{} {} 团战首次查询{}（{}）'.format(stamp, client.account, status, session))
-
+def _query_war(client):
     return client.call('GuildWarHandler.QueryFullGuildWarData', {},
-                       required_key='GuildWarData',
-                       on_first_result=first_result if report_first else None)
+                       required_key='GuildWarData')
 
 
 def _refresh_resources(warnings):
@@ -448,7 +431,7 @@ def _collect_battles(client, war, lines):
             lines.append('{}失败 {} 条'.format(label, result[key]))
 
 
-def _update_all_sync(run_daily=False, report_first=None):
+def _update_all_sync(run_daily=False):
     init_database()
     reports = {}
     shared = []
@@ -463,6 +446,9 @@ def _update_all_sync(run_daily=False, report_first=None):
                    accounts[c].get('GroupIDs', {}).values())
     for cuid in order:
         lines = reports[cuid] = []
+        # The scheduled job logs the first account in just before the 08:00
+        # reset so it can query the war right at 08:00.
+        stale_login = run_daily and 86400 - time.time() % 86400 <= 120
         try:
             client = get_game_client(reload_config=True, account=cuid)
             client.login(attempts=3, force=True)
@@ -470,27 +456,25 @@ def _update_all_sync(run_daily=False, report_first=None):
             lines.append(f'登录失败：{exc}')
             continue
 
-        logged_in = time.time()
         if client.account != cuid:
             reports[client.account] = reports.pop(cuid)
             lines.append(f'已将配置 CUID 从 {cuid} 更新为 {client.account}')
         if cuid in pool:
-            collectors.append((client, logged_in))
-        if run_daily:
-            remaining = 86400 - logged_in % 86400
-            if remaining <= 10:
+            collectors.append(client)
+        if stale_login:
+            remaining = 86400 - time.time() % 86400
+            if remaining <= 120:
                 time.sleep(remaining)
         targets = dict.fromkeys(client.config.get('GroupIDs', {}).values())
         war = None
         if SELF_GUILD in targets:
             try:
-                war = _query_war(client, logged_in, report_first)
+                war = _query_war(client)
                 if not isinstance(war.get('GuildWarData'), dict):
                     war = None
                     raise GameRequestError('团战响应缺少有效 GuildWarData')
             except Exception as exc:
                 lines.append(f'团战查询失败：{exc}')
-            report_first = None
             if war:
                 if war['GuildWarData'].get('ServerInfo'):
                     season_data = war
@@ -498,6 +482,12 @@ def _update_all_sync(run_daily=False, report_first=None):
                     match_id = current_match_id(war)
                 except GameRequestError:
                     match_id = None
+        if stale_login:
+            # Login data from before the reset lacks the new day's daily state.
+            try:
+                client.login(attempts=3, force=True)
+            except Exception:
+                pass
         if not resources_ready:
             _refresh_resources(shared)
             resources_ready = True
@@ -521,12 +511,12 @@ def _update_all_sync(run_daily=False, report_first=None):
         if not lines:
             lines.append('未配置群，跳过群数据采集')
     if collectors:
-        collector, login_time = random.choice(collectors)
+        collector = random.choice(collectors)
         shared.append(f'前20采集账号：{collector.account}')
         try:
             # Season timing is server-wide. Only fetch it separately if no self query supplied it.
             if season_data is None:
-                season_data = _query_war(collector, login_time)
+                season_data = _query_war(collector)
             _collect_battles(collector, season_data, shared)
         except Exception as exc:
             shared.append(f'前20采集失败：{exc}')

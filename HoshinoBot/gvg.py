@@ -48,22 +48,8 @@ async def report_to_superuser(message):
 
 async def run_update_job(service, bot=None, ev=None, notify_superuser=True,
                          run_daily=False):
-    loop = asyncio.get_running_loop()
-
-    async def send_first_result(message):
-        try:
-            if not await report_to_superuser(message):
-                service.logger.warning('团战首查结果未能私信：{}'.format(message))
-        except Exception:
-            service.logger.exception('团战首查结果 QQ 私信发送失败')
-
-    def report_first(message):
-        asyncio.run_coroutine_threadsafe(send_first_result(message), loop)
-
     try:
-        result = await asyncio.to_thread(
-            update_all_sync, run_daily=run_daily,
-            report_first=report_first if run_daily else None)
+        result = await asyncio.to_thread(update_all_sync, run_daily=run_daily)
         message = update_result_text(result)
         status = '团战更新结束'
     except Exception as exc:
@@ -207,7 +193,7 @@ def register_gvg(service):
     init_database()
 
     @service.scheduled_job(
-        CronTrigger(hour=23, minute=59, second=50, timezone='UTC'),
+        CronTrigger(hour=23, minute=59, second=55, timezone='UTC'),
         misfire_grace_time=30)
     async def gvg_daily_update():
         await run_update_job(service, run_daily=True)

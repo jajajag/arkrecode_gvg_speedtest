@@ -302,7 +302,7 @@ class GameClient:
                 attempts, last_error)) from last_error
 
     def call(self, route, data=None, attempts=3, delay=None,
-             required_key=None, login_attempts=3, on_first_result=None):
+             required_key=None, login_attempts=3):
         with self._request_lock:
             last_error = None
             for attempt in range(1, attempts + 1):
@@ -316,13 +316,9 @@ class GameClient:
                     last_error = exc
                     self.aid = self.session_id = self.cuid = None
                     self.login_data = None
-                    if attempt == 1 and on_first_result:
-                        on_first_result(None, exc)
                     if attempt < attempts:
                         self.login(attempts=login_attempts)
                 else:
-                    if attempt == 1 and on_first_result:
-                        on_first_result(result, None)
                     return result
             raise GameRequestError(
                 '{} 连续请求 {} 次失败：{}'.format(
