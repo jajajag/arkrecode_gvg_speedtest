@@ -622,12 +622,15 @@ def format_guild_history(route, db_path=DATA_DB_PATH):
     finally:
         conn.close()
 
-    same, other, missing = [], [], []
+    latest, same, other, missing = [], [], [], []
     names = Counter(p['name'] for p in players)
     for player in players:
         name = player['name']
         if names[name] > 1:
             name += f"（{player['cuid']}）"
+        if (player['info'] or '').strip():
+            latest.append(name)
+            continue
         history = histories.get(player['cuid'])
         if not history:
             missing.append(name)
@@ -638,9 +641,9 @@ def format_guild_history(route, db_path=DATA_DB_PATH):
         else:
             other.append(name)
     guild = players[0]['enemy_name'] or '当前对手'
-    lines = [f'当前对战：{guild}，{len(same) + len(other)}人有历史情报']
-    for label, group in (('疑似没换防', same), ('有历史情报', other),
-                         ('无历史情报', missing)):
+    lines = [f'当前对战：{guild}，{len(latest)}人有最新情报，{len(same) + len(other)}人有历史情报']
+    for label, group in (('有最新情报', latest), ('疑似没换防', same),
+                         ('有历史情报', other), ('无历史情报', missing)):
         lines.append(f'{label}（{len(group)}人）：' + ('、'.join(group) or '无'))
     return '\n'.join(lines)
 

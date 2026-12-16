@@ -98,7 +98,7 @@ GVG_HELP_GUILD = (
     '团战 [作业] 角色1 角色2 角色3\n'
     '团战 一速 玩家名或UID 速度\n'
     '团战 信息 玩家名或UID 内容\n'
-    '团战 历史（当前对手情报汇总）\n'
+    '团战 数据/历史（当前对手情报汇总）\n'
     '团战 历史 玩家名或UID\n'
     '团战 玩家名或UID\n'
     '团战 错题本 团名 [场数]\n'
@@ -111,13 +111,6 @@ QUERY_LOCK = asyncio.Lock()
 
 
 def query_reply(raw, routes, has_images=False):
-    if len(routes) > 1:
-        for route in routes:
-            prefix = f'[{route[0]}]'
-            if raw.startswith(prefix):
-                routes = [route]
-                raw = raw[len(prefix):].strip()
-                break
     selves = [r for r in routes if r[1] == SELF_GUILD]
     targets = {r[1]: r for r in routes if r[1] != SELF_GUILD}
     if not raw:
@@ -126,10 +119,9 @@ def query_reply(raw, routes, has_images=False):
             help_text.append(GVG_HELP_SELF)
         if targets:
             help_text.append(GVG_HELP_GUILD)
-        if len(routes) > 1:
-            help_text.append('可指定账号，例如“团战 [{}] 玩家名”。可选账号：{}'.format(
-                routes[0][0], '、'.join(name for name, _ in routes)))
         return '\n'.join(help_text)
+    if raw == '数据' and targets:
+        raw = '历史'
     if raw == '错题本' or re.match(r'错题本\s', raw):
         content = raw[len('错题本'):].strip()
         match = re.fullmatch(r'(.+?)(?:\s+(\d+))?', content)
@@ -144,8 +136,7 @@ def query_reply(raw, routes, has_images=False):
     own = bool(selves) and not member_command
     if not own:
         if len(targets) > 1:
-            return '请指定目标公会对应的账号，例如“团战 [{}] {}”。可选账号：{}'.format(
-                next(iter(targets.values()))[0], raw, '、'.join(name for name, _ in targets.values()))
+            return '本群绑定了多个目标公会，请在 account.json 中只保留一个。'
         route = next(iter(targets.values()))
     if not own and (raw == '一速' or re.match(r'一速\s', raw)):
         content = raw[len('一速'):].strip()
