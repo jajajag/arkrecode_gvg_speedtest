@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import numpy as np
 
@@ -96,3 +97,78 @@ def overtake_prob(v1, v2):
         p = 361 / 2 * r - 380 + 200 / r
 
     return p
+
+
+def _is_int(token: str) -> bool:
+    return re.fullmatch(r"[+-]?\d+", token) is not None
+
+
+def _mark_first_actor(allies, enemies):
+    # Promote a lone 100 end gauge to 101 to mark the first actor.
+    end_gauge = [x[2] for x in allies + enemies]
+    if not any(v > 100 for v in end_gauge) and end_gauge.count(100) == 1:
+        for lst in (allies, enemies):
+            for idx, item in enumerate(lst):
+                if item[2] == 100:
+                    lst[idx] = item[:2] + (101,) + item[3:]
+
+
+def parse_speed_input(text: str):
+    tokens = text.strip().split()
+    allies, enemies, character = [], [], []
+    pos = 0
+    for token in tokens:
+        # Character name or action gauges.
+        if pos < 3:
+            if pos == 0:
+                character.append(token)
+            else:
+                character.append(int(token))
+            pos += 1
+        else:
+            # Speed value marks an ally.
+            if token.isdigit():
+                character.append(int(token))
+                allies.append(tuple(character))
+                character = []
+                pos = 0
+            # Otherwise start the next character; previous one is an enemy.
+            else:
+                enemies.append(tuple(character))
+                character = [token]
+                pos = 1
+    # Flush the trailing character as an enemy.
+    if character:
+        enemies.append(tuple(character))
+    _mark_first_actor(allies, enemies)
+    return allies, enemies
+
+
+def parse_summary_input(text: str):
+    tokens = text.strip().split()
+    title = tokens[0]
+    allies, enemies = [], []
+    i = 1
+    while i < len(tokens):
+        # Match (name, start_gauge, end_gauge).
+        if i + 2 >= len(tokens) or _is_int(tokens[i]) or (not _is_int(tokens[i + 1])) or (not _is_int(tokens[i + 2])):
+            i += 1
+            continue
+        name = tokens[i]
+        g1 = int(tokens[i + 1])
+        g2 = int(tokens[i + 2])
+        i += 3
+        # Ally: (name, g1, g2, speed).
+        if i < len(tokens) and _is_int(tokens[i]):
+            allies.append((name, g1, g2, int(tokens[i])))
+            i += 1
+            continue
+        # Enemy: (name, g1, g2, note).
+        note = ""
+        if i < len(tokens) and not _is_int(tokens[i]):
+            if not (i + 2 < len(tokens) and _is_int(tokens[i + 1]) and _is_int(tokens[i + 2])):
+                note = tokens[i]
+                i += 1
+        enemies.append((name, g1, g2, note))
+    _mark_first_actor(allies, enemies)
+    return title, allies, enemies

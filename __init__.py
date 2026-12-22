@@ -1,7 +1,11 @@
-import re
 from hoshino import Service, priv
 from hoshino.typing import CQEvent
-from .HoshinoBot.speed import compute_speed_async, overtake_prob
+from .HoshinoBot.speed import (
+    compute_speed_async,
+    overtake_prob,
+    parse_speed_input,
+    parse_summary_input,
+)
 
 sv_name = '团战测速'
 sv_help = (
@@ -22,40 +26,6 @@ sv_help = (
 sv = Service(name=sv_name, use_priv=priv.NORMAL, manage_priv=priv.ADMIN,
              visible=True, enable_on_default=True, bundle='娱乐', help_=sv_help)
 
-def _parse_tokens_test(text: str):
-    # Initialization
-    tokens = text.strip().split()
-    allies, enemies, character = [], [], []
-    pos = 0
-    for token in tokens:
-        # Character name, or action gauges
-        if pos < 3:
-            if pos == 0: character.append(token)
-            else: character.append(int(token))
-            pos += 1
-        else:
-            # Speed
-            if token.isdigit():
-                character.append(int(token))
-                allies.append(tuple(character))
-                character = []
-                pos = 0
-            # Next character's name
-            else:
-                enemies.append(tuple(character))
-                character = [token]
-                pos = 1
-    # Put the last charactor into enmies if it has three elements
-    if character: enemies.append(tuple(character))
-    # Change the action gauge to 100 if not a single >100 value is specified
-    end_gauge = [x[2] for x in allies + enemies]
-    if not any(v > 100 for v in end_gauge) and end_gauge.count(100) == 1:
-        for lst in (allies, enemies):
-            for i, item in enumerate(lst):
-                if item[2] == 100:
-                    lst[i] = item[:2] + (101,) + item[3:]
-    return allies, enemies
-
 # 示例：团战测速 水马 1 56 135 水琴 1 70 170 水拳 4 58 131 朱茵 1 101 盖儿 1 84
 @sv.on_prefix('团战测速')
 async def speed_test(bot, ev: CQEvent):
@@ -66,7 +36,7 @@ async def speed_test(bot, ev: CQEvent):
         await bot.finish(ev, sv_help, at_sender=False)
     # Parse the input tokens
     try:
-        allies, enemies = _parse_tokens_test(raw)
+        allies, enemies = parse_speed_input(raw)
         if not allies or not enemies:
             raise ValueError
         # Compute the speeds of enemies
@@ -86,44 +56,6 @@ async def speed_test(bot, ev: CQEvent):
     msg = '\n'.join(lines)
     await bot.send(ev, msg, at_sender=False)
 
-def _parse_tokens_summary(text: str):
-    tokens = text.strip().split()
-    # Re for checking int input
-    is_int = lambda s: re.fullmatch(r"[+-]?\d+", s) is not None
-    # Title
-    title = tokens[0]
-    allies, enemies = [], []
-    i = 1
-    while i < len(tokens):
-        # (name, g1, g2)
-        if i + 2 >= len(tokens) or is_int(tokens[i]) or (not is_int(tokens[i+1])) or (not is_int(tokens[i+2])):
-            i += 1
-            continue
-        name = tokens[i]
-        g1 = int(tokens[i + 1])
-        g2 = int(tokens[i + 2])
-        i += 3
-        # Alley: (name, g1, g2, speed)
-        if i < len(tokens) and is_int(tokens[i]):
-            allies.append((name, g1, g2, int(tokens[i])))
-            i += 1
-            continue
-        # Enemy: (name, g1, g2, note or "")
-        note = ""
-        if i < len(tokens) and not is_int(tokens[i]):
-            if not (i + 2 < len(tokens) and is_int(tokens[i + 1]) and is_int(tokens[i + 2])):
-                note = tokens[i]
-                i += 1
-        enemies.append((name, g1, g2, note))
-    # Change the action gauge to 100 if not a single >100 value is specified
-    end_gauge = [x[2] for x in allies + enemies]
-    if not any(v > 100 for v in end_gauge) and end_gauge.count(100) == 1:
-        for lst in (allies, enemies):
-            for idx, item in enumerate(lst):
-                if item[2] == 100:
-                    lst[idx] = item[:2] + (101,) + item[3:]
-    return title, allies, enemies
-
 # 示例：团战总结 上路上半 水马 1 56 135 水琴 1 70 170 水拳 4 58 131 朱茵 1 101 专武1.3w 盖儿 1 84 闪避羁绊
 @sv.on_prefix('团战总结')
 async def speed_summary(bot, ev: CQEvent):
@@ -131,7 +63,7 @@ async def speed_summary(bot, ev: CQEvent):
     if not raw.strip():
         await bot.finish(ev, sv_help, at_sender=False)
     try:
-        title, allies, enemies = _parse_tokens_summary(raw)
+        title, allies, enemies = parse_summary_input(raw)
         if not allies or not enemies:
             raise ValueError
         ret = await compute_speed_async(allies=allies, enemies=enemies,

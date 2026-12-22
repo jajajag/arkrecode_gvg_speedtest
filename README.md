@@ -57,7 +57,7 @@ pyinstaller -F Frida/speed.py --collect-all frida --collect-all UnityPy --clean 
 git clone https://github.com/jajajag/arkrecode_gvg_speedtest
 ```
 
-2. 在 `config/__bot__.py` 的模块列表中加入 `ark_recode_gvg_speedtest`
+2. 在 `config/__bot__.py` 的模块列表中加入 `arkrecode_gvg_speedtest`
 
 3. 安装 numpy
 
