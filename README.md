@@ -59,30 +59,17 @@ git clone https://github.com/jajajag/arkrecode_gvg_speedtest
 
 2. 在 `config/__bot__.py` 的模块列表中加入 `ark_recode_gvg_speedtest`
 
-3. 安装 UnityPy
+3. 安装 numpy
 
 ```
-pip install requests UnityPy
+pip install numpy
 ```
 
-4. 复制 `HoshinoBot/data/account_example.json` 为 `HoshinoBot/data/account.json`，给每个游戏账号填写 `Token` 和 `DeviceID`，`CUID` 可留空。`GroupIDs` 配置查询群的群号，`EquipTemplates` 填写商店装备模板，`QueryGuildWarRank` 用于采集前排团战对阵。
+4. 重启 HoshinoBot 后，发送 `团战测速` 或 `帮助团战测速` 查看用法。
 
-5. 重启 HoshinoBot 后，发送 `团战测速` 或 `帮助团战测速` 查看用法。
+团战数据、作业、日常等功能已移到独立的私有插件 `arkrecode_gvg_secret`。
 
 ### 可用指令
-
-团战示例：
-
-```text
-团战 [作业] 角色1 角色2 角色3
-团战 一速 玩家名或UID 速度
-团战 信息 玩家名或UID 内容
-团战 历史 玩家名或UID
-团战 错题本 团名 [场数]
-团战 玩家名或UID
-团战 清日常（仅限Bot主）
-团战 更新数据（仅限Bot主）
-```
 
 团战测速示例：
 

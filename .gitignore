@@ -1,4 +1,3 @@
 *.swp
 Frida/speed.exe
 **/__pycache__/
-HoshinoBot/data/account.json
